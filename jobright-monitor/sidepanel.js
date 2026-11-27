@@ -45,8 +45,9 @@ function syncButtons() {
 // Job board
 //
 // The picker under Auto/Manual says where Auto fetches jobs from. Jobright,
-// Dice, Glassdoor, Indeed and ZipRecruiter each have a content script; Indeed
-// opens at the search the form below asks for rather than a fixed page.
+// Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter each have a content
+// script; every searched board but Jobright opens at the search the form
+// below asks for rather than a fixed page.
 // Monster can be picked but has no fetcher yet, so Start stays off and the
 // panel says why. The choice is remembered in this panel's own storage.
 // ---------------------------------------------------------------------------
@@ -55,14 +56,15 @@ const SOURCE_NAMES = {
   jobright: "Jobright",
   dice: "Dice",
   glassdoor: "Glassdoor",
+  grabjobs: "GrabJobs",
   himalayas: "Himalayas",
   indeed: "Indeed",
   monster: "Monster",
   ziprecruiter: "ZipRecruiter"
 };
-const SUPPORTED_SOURCES = new Set(["jobright", "dice", "glassdoor", "himalayas", "indeed", "ziprecruiter"]);
+const SUPPORTED_SOURCES = new Set(["jobright", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
 // Boards the search form applies to. Jobright's feed is its own recommendations.
-const SEARCHABLE_SOURCES = new Set(["dice", "glassdoor", "himalayas", "indeed", "ziprecruiter"]);
+const SEARCHABLE_SOURCES = new Set(["dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
 // Boards searched through an API: no tab, so no browser needed.
 const API_SOURCES = new Set(["himalayas"]);
 // What the status line says while a run opens that board's page.
@@ -70,6 +72,7 @@ const SOURCE_OPENING = {
   jobright: "Opening jobright.ai/jobs/recommend…",
   dice: "Opening the Dice job search…",
   glassdoor: "Opening the Glassdoor job search…",
+  grabjobs: "Opening the GrabJobs job search…",
   himalayas: "Searching Himalayas…",
   indeed: "Opening the Indeed job search…",
   ziprecruiter: "Opening the ZipRecruiter job search…"
@@ -93,14 +96,46 @@ try {
 // rendered error instead.
 // ---------------------------------------------------------------------------
 
+// How long this panel waits before giving up on its own, as a last resort —
+// chrome.runtime.sendMessage's own promise can simply never settle at all
+// (neither resolve nor reject) if this panel's connection to the service
+// worker is orphaned, which happens after reloading the extension while the
+// panel was already open: the worker restarts, but this already-open page
+// can be left talking to a dead port. Without this, a button disabled while
+// its request is in flight (Test Connection, Start, …) stayed disabled
+// forever, with nothing — not even an error — ever telling the user why.
+// Generous on purpose: several of these calls are meant to wait minutes for
+// a real answer (see bid-profiles.js's own timeouts) and must not be cut off
+// before they would have succeeded; this is only the backstop for when the
+// underlying promise is truly never going to settle at all.
+const SEND_TIMEOUT_MS = 11 * 60 * 1000;
+
 async function send(msg) {
   try {
-    const reply = await chrome.runtime.sendMessage(msg);
+    const reply = await Promise.race([
+      chrome.runtime.sendMessage(msg),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("no reply — try closing and reopening this panel")), SEND_TIMEOUT_MS))
+    ]);
     if (reply === undefined) throw new Error("no reply from the extension service worker");
     return reply;
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+// Right after switching to a different extension-paired profile, that
+// profile's connection can still be waking back up (its Manifest V3 service
+// worker had gone idle — see bridge.js's keep-alive) — a request made in
+// that narrow window times out even though the pairing itself is fine. A
+// couple of quick, silent retries ride out that gap instead of surfacing a
+// false "could not load" on the very first attempt.
+async function sendWithRetry(msg, attempts = 2, delayMs = 1000) {
+  let reply = await send(msg);
+  for (let i = 1; !reply.ok && i < attempts; i++) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    reply = await send(msg);
+  }
+  return reply;
 }
 
 function setStatus(text, kind = "") {
@@ -373,12 +408,15 @@ function appendOutcomes(container, results) {
   for (const r of results) {
     const who = whoOf(r);
     if (!r.resume?.ok) {
+      // One pill, not two saying almost the same thing: the save is gated on
+      // the resume, so "nothing sent" is always true whenever this fires —
+      // worth knowing, not worth its own separate line every time.
       container.appendChild(
-        tag(r.resume?.skipped ? "job-note" : "job-note warn", `${who}No resume: ${r.resume?.error || "unknown"}`)
+        tag(
+          r.resume?.skipped ? "job-note" : "job-note warn",
+          `${who}No resume, nothing sent — ${r.resume?.error || "unknown"}`
+        )
       );
-      // The save is gated on the resume, so this one went nowhere. Said
-      // plainly rather than leaving it with no outcome at all.
-      container.appendChild(tag("job-note warn", `${who}Not sent — nothing is saved without a resume`));
       continue;
     }
     for (const w of r.resume.warnings || []) container.appendChild(tag("job-note warn", `${who}${w}`));
@@ -558,6 +596,19 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (msg.stage === "waiting") showManualStatus(`${who}Waiting for data from ChatGPT — this takes as long as the model does…`);
     if (msg.stage === "building") showManualStatus(`${who}Answer received — building the resume…`);
     if (msg.stage === "saving") showManualStatus(`${who}Resume built — sending it to localhost:4500…`);
+    return false;
+  }
+
+  // The same outcome generateManual()'s own reply carries, pushed again on a
+  // channel the panel listens on continuously rather than one tied to the
+  // single request that started it — so it still gets through even if that
+  // request's port went stale partway through (a real ChatGPT call can run
+  // long enough for the service worker to idle out and restart once), which
+  // otherwise left a completed, saved resume reported as stuck "pending"
+  // forever. settleManualResult (below) is shared with the direct reply path
+  // and only acts on whichever of the two arrives first for this requestId.
+  if (msg?.type === "MANUAL_RESULT") {
+    settleManualResult(msg.requestId, msg.payload);
     return false;
   }
 
@@ -965,7 +1016,7 @@ function selectSource(source) {
   sourceNoteEl.hidden = supported;
   sourceNoteEl.textContent = supported
     ? ""
-    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, Dice, Glassdoor, Indeed and ZipRecruiter fetch jobs for now.`;
+    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter fetch jobs for now.`;
   try {
     localStorage.setItem(SOURCE_KEY, source);
   } catch {
@@ -1083,6 +1134,20 @@ function showManualStatus(text, kind = "") {
   manualStatusEl.textContent = text;
 }
 
+// Just the result and the one number that says how good it is — this is
+// also what the desktop app's own toast notification shows verbatim (see
+// preload.js's watchFinishedActions), so no secondary explanation belongs
+// here.
+function savedMessage(results) {
+  const scores = results.map((r) => String(r.resume?.data?.atsScore ?? "").trim()).filter(Boolean);
+  if (results.length === 1) {
+    return scores[0] ? `Saved — ATS score ${scores[0]}/100` : "Saved";
+  }
+  return scores.length === results.length
+    ? `Saved for all ${results.length} profiles — ATS ${scores.join(", ")}`
+    : `Saved for all ${results.length} profiles`;
+}
+
 // The same outcomes the feed puts on a row, under the form instead: for each
 // profile, what the model gave back and whether it was sent, and the answers
 // themselves to check those against.
@@ -1112,9 +1177,7 @@ function renderManualResult({ results = [], duplicate, existingOn = [], checkErr
   // nothing was sent for that profile, so its tab has nothing half-written.
   const saved = appendOutcomes(manualResultEl, results);
   showManualStatus(
-    saved === results.length
-      ? `Saved with resume${results.length > 1 ? ` for all ${results.length} profiles` : ""} — the collector writes the PDFs from here.`
-      : `Saved for ${saved} of ${results.length} profile(s) — see below.`,
+    saved === results.length ? savedMessage(results) : `Saved for ${saved} of ${results.length} profile(s) — see below.`,
     saved === results.length ? "saved" : "warn"
   );
 
@@ -1127,6 +1190,26 @@ function renderManualResult({ results = [], duplicate, existingOn = [], checkErr
   box.appendChild(summary);
   appendAnswers(box, results);
   manualResultEl.appendChild(box);
+}
+
+// Whichever of the two answers for this requestId lands first — the direct
+// reply to the GENERATE_MANUAL call, or the MANUAL_RESULT broadcast
+// background.js sends the moment it actually finishes — wins; the other is
+// a no-op. See the MANUAL_RESULT handler above and generateManual() in
+// background.js for why there are two.
+let pendingManualRequestId = null;
+
+function settleManualResult(requestId, reply) {
+  if (!requestId || requestId !== pendingManualRequestId) return;
+  pendingManualRequestId = null;
+  manualGenerateEl.disabled = false;
+
+  if (!reply.ok) {
+    showManualStatus(`Failed: ${reply.error}`, "warn");
+    return;
+  }
+
+  renderManualResult(reply);
 }
 
 manualGenerateEl.addEventListener("click", async () => {
@@ -1144,19 +1227,25 @@ manualGenerateEl.addEventListener("click", async () => {
     return;
   }
 
+  const requestId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  pendingManualRequestId = requestId;
   manualGenerateEl.disabled = true;
   showManualStatus("Checking whether the collector already has this job…");
 
-  const reply = await send({ type: "GENERATE_MANUAL", job: { company, title, url, description } });
+  const reply = await send({ type: "GENERATE_MANUAL", job: { company, title, url, description }, requestId });
 
-  manualGenerateEl.disabled = false;
-
-  if (!reply.ok) {
-    showManualStatus(`Failed: ${reply.error}`, "warn");
+  // A rejection generateManual() returns directly, before it ever starts
+  // anything long enough to go stale (the empty-fields check, the "already
+  // writing one" guard) carries no requestId of its own — settle it here
+  // unconditionally rather than dropping it for not matching.
+  if (!reply.requestId) {
+    pendingManualRequestId = null;
+    manualGenerateEl.disabled = false;
+    if (!reply.ok) showManualStatus(`Failed: ${reply.error}`, "warn");
     return;
   }
 
-  renderManualResult(reply);
+  settleManualResult(requestId, reply);
 });
 
 // Connected to an Octo Browser profile the app only reads a job from it, so
@@ -1562,16 +1651,20 @@ function distinct(values) {
   return [...seen.values()];
 }
 
-// Rebuilds a picker's options, keeping `selected`. A value no profile
-// carries — renamed on the dashboard since, or the profiles not loaded yet —
-// stays as an option of its own rather than blanking, which would save as
-// nothing on the next Save.
+// Rebuilds a picker's options, keeping `selected` — or, with nothing to
+// keep, the first choice offered, so the picker always reads as something
+// real rather than a "— Select —" prompt. A value no profile carries —
+// renamed on the dashboard since, or the profiles not loaded yet — stays as
+// an option of its own rather than blanking, which would save as nothing on
+// the next Save. With no values at all, the picker is left with no options
+// and nothing selected: there is nothing real to show yet.
 function fillChoices(select, values, selected) {
-  select.replaceChildren(new Option("— Select —", ""));
+  select.replaceChildren();
   for (const value of values) select.add(new Option(value, value));
+  if (!values.length) return;
   const wanted = matchKey(selected);
   if (!wanted) {
-    select.value = "";
+    select.value = values[0];
     return;
   }
   const match = [...select.options].find((o) => o.value && matchKey(o.value) === wanted);
@@ -2110,7 +2203,7 @@ function profileCard(profile, open) {
 async function loadProfiles() {
   reloadProfilesEl.disabled = true;
   showProfilesStatus("Loading profiles…");
-  const reply = await send({ type: "GET_PROFILES" });
+  const reply = await sendWithRetry({ type: "GET_PROFILES" });
   reloadProfilesEl.disabled = false;
 
   if (!reply.ok) {
@@ -2613,7 +2706,7 @@ function syncRbProfileNote() {
 
 async function loadRbProfiles() {
   if (!RB_SEND_AS) return;
-  const reply = await send({ type: "GET_PROFILES" });
+  const reply = await sendWithRetry({ type: "GET_PROFILES" });
   if (!reply.ok) {
     rbProfileEl.replaceChildren(new Option("Profiles not loaded", ""));
     $("rbProfileNote").textContent = "";
@@ -2627,10 +2720,13 @@ async function loadRbProfiles() {
     // not remembered
   }
   rbProfileEl.replaceChildren(
-    new Option("Pick a profile…", ""),
     ...rbProfiles.map((p) => new Option(p.sheet?.applicant ? `${p.name} · ${p.sheet.applicant}` : p.name, String(p.id)))
   );
-  if (rbProfiles.some((p) => String(p.id) === saved)) rbProfileEl.value = saved;
+  // The one remembered from last time, or — with nothing to remember, or it
+  // no longer being one of the profiles on offer — the first one, so the
+  // picker never sits on an empty "pick one" prompt when there is something
+  // real to show.
+  rbProfileEl.value = rbProfiles.some((p) => String(p.id) === saved) ? saved : rbProfiles[0] ? String(rbProfiles[0].id) : "";
   syncRbProfileNote();
 }
 

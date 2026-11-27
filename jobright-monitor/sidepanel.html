@@ -174,15 +174,11 @@
           <div class="field-row profile-pick">
             <div>
               <label class="field-label" for="profileCountry">Country</label>
-              <select id="profileCountry">
-                <option value="">— Select —</option>
-              </select>
+              <select id="profileCountry"></select>
             </div>
             <div>
               <label class="field-label" for="profileRole">Role</label>
-              <select id="profileRole">
-                <option value="">— Select —</option>
-              </select>
+              <select id="profileRole"></select>
             </div>
             <button id="reloadProfiles" class="icon-btn" type="button"
                     aria-label="Reload profiles" title="Reload profiles">
@@ -241,6 +237,7 @@
             <option value="jobright">Jobright</option>
             <option value="dice">Dice</option>
             <option value="glassdoor">Glassdoor</option>
+            <option value="grabjobs">GrabJobs</option>
             <option value="himalayas">Himalayas</option>
             <option value="indeed">Indeed</option>
             <option value="monster">Monster</option>
@@ -379,9 +376,6 @@
     <!-- The same generate-and-save pass the queue runs, with the two things it
          would have read off the page typed in instead. -->
     <div id="manual-body" class="form" hidden>
-      <!-- Desktop app, connected to Octo Browser: fills the form from its tab. -->
-      <button id="catchJob" type="button" hidden>Catch Job</button>
-
       <label class="field-label" for="manualCompany">Company name</label>
       <input id="manualCompany" type="text" autocomplete="off" placeholder="e.g. Acme Robotics">
 
@@ -396,6 +390,8 @@
                 placeholder="Paste the posting — responsibilities, requirements, the lot."></textarea>
 
       <div class="controls form-actions">
+        <!-- Desktop app, connected to Octo Browser: fills the form from its tab. -->
+        <button id="catchJob" type="button" hidden>Catch Job</button>
         <button id="manualGenerate" class="primary" type="button">Generate</button>
       </div>
 
@@ -439,5 +435,6 @@
   </section>
 
   <script src="sidepanel.js"></script>
+  <script src="bridge-setup.js"></script>
 </body>
 </html>

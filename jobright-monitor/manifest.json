@@ -6,7 +6,7 @@
 
   "minimum_chrome_version": "116",
 
-  "permissions": ["storage", "tabs", "scripting", "sidePanel"],
+  "permissions": ["storage", "tabs", "scripting", "sidePanel", "alarms"],
   "host_permissions": [
     "https://jobright.ai/*",
     "https://*.jobright.ai/*",
@@ -15,6 +15,8 @@
     "https://www.ziprecruiter.com/*",
     "https://*.indeed.com/*",
     "https://himalayas.app/*",
+    "https://grabjobs.co/*",
+    "https://www.linkedin.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
     "https://api.openai.com/*",
@@ -56,6 +58,11 @@
     {
       "matches": ["https://*.indeed.com/*"],
       "js": ["content-indeed.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://grabjobs.co/*"],
+      "js": ["content-grabjobs.js"],
       "run_at": "document_idle"
     }
   ],

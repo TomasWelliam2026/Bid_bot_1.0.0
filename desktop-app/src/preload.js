@@ -16,23 +16,21 @@ const path = require("node:path");
 // extension's folder, which does not hold them, so they go in as data URLs.
 function logoUrl(file) {
   try {
-    return `data:image/png;base64,${fs.readFileSync(path.join(__dirname, "..", "assets", file)).toString("base64")}`;
+    const mime = file.endsWith(".svg") ? "image/svg+xml" : "image/png";
+    return `data:${mime};base64,${fs.readFileSync(path.join(__dirname, "..", "assets", file)).toString("base64")}`;
   } catch {
     return ""; // no logo: the name alone
   }
 }
 const LOGO = logoUrl("logo.png");
 const LOGO_DARK = logoUrl("logo-dark.png") || LOGO;
-// Octo Browser's and Chrome's own icons — wherever the bar names one of them
-// (the Octo Settings button, and each profile row's browser label), rather
-// than a hand-drawn stand-in or the name alone.
-const OCTO_ICON = logoUrl("octo-browser-icon.png");
-const CHROME_ICON = logoUrl("chrome-icon.png");
-// A plain black silhouette of the same icon, for the Octo Settings button —
+// A plain black silhouette of Octo Browser's icon, for the Octo Settings button —
 // that button follows the other icon buttons' own look (a line glyph in
 // --muted, --accent once picked), so a full-colour image there would be the
 // odd one out; a CSS mask lets the one glyph still be recolored the same way.
 const OCTO_MASK = logoUrl("octo-browser-mask.png");
+const OCTO_ICON = logoUrl("octo-browser-icon.png");
+const CHROME_ICON = logoUrl("chrome-icon.svg");
 
 // ---------------------------------------------------------------------------
 // chrome.*, as the panel calls it
@@ -78,7 +76,14 @@ window.chrome = {
   runtime: {
     id: "bidbot-desktop",
     getURL: (p) => `app://ext/${String(p).replace(/^\//, "")}`,
-    sendMessage: (message) => ipcRenderer.invoke("rt:send", message),
+    // GET_PROFILES just reads the shared, profile-agnostic bid-profile list
+    // off the collector — the app can answer that directly itself (a plain
+    // fetch, no browser needed at all), via app:getProfiles, rather than
+    // waiting on whichever profile happens to be picked in the bar (which may
+    // not be connected, may still be waking its service worker back up, or —
+    // with none of them actually live right now — may never answer at all).
+    // Everything else stays tied to that one picked profile.
+    sendMessage: (message) => ipcRenderer.invoke(message?.type === "GET_PROFILES" ? "app:getProfiles" : "rt:send", message),
     onMessage: {
       addListener: (fn) => messageListeners.add(fn),
       removeListener: (fn) => messageListeners.delete(fn),
@@ -216,20 +221,44 @@ const BAR_CSS = `
 #linkPanel .lp-head,
 #linkPanel .lp-row {
   display: grid;
-  grid-template-columns: 1fr 1.3fr;
+  grid-template-columns: 1fr 1.1fr auto;
   gap: 10px;
   align-items: center;
 }
 #linkPanel .lp-head { margin-bottom: 6px; }
 #linkPanel .lp-head .field-label { margin: 0; }
-#linkPanel .lp-row { padding: 5px 0; border-top: 1px solid var(--line-soft, #e6e6ee); }
-/* Octo Browser's or Chrome's own icon stands for the name now — no "Octo
-   Browser" / "Google Chrome" text label beneath the profile's own name. */
+#linkPanel .lp-row { padding: 7px 0; border-top: 1px solid var(--line-soft, #e6e6ee); }
+#linkPanel .lp-row:first-of-type { border-top: 0; }
 #linkPanel .lp-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; font-weight: 600; }
 #linkPanel .lp-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-#linkPanel .lp-browser-icon { flex: none; width: 16px; height: 16px; border-radius: 3px; }
 #linkPanel select { width: 100%; min-width: 0; }
 #linkPanel .form-actions { margin-top: 10px; }
+/* The status dot, Select button and log line each row also carries —
+   folded in from what used to be the separate "Run several profiles at
+   once" panel. */
+#linkPanel .lp-dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: var(--muted, #767685); }
+#linkPanel .lp-row[data-state="connected"] .lp-dot { background: var(--ok, #12915f); }
+#linkPanel .lp-select {
+  flex: none;
+  height: 26px;
+  padding: 0 10px;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--fg, #1d1d27);
+  background: var(--bg, #f6f6fa);
+  border: 1px solid var(--line, #dcdce6);
+  border-radius: 7px;
+  cursor: pointer;
+}
+#linkPanel .lp-select:disabled { opacity: 0.55; cursor: default; }
+#linkPanel .lp-log {
+  grid-column: 1 / -1;
+  font-family: var(--log-font, monospace);
+  font-size: 10.5px;
+  color: var(--muted, #767685);
+  overflow-wrap: anywhere;
+}
+#linkPanel .lp-log[hidden] { display: none; }
 /* Shown in linkPanel while it is still loading (fillLinkPanel's own awaits —
    Octo's profiles, the running browsers, the bid profiles) — the panel is
    otherwise simply blank for that stretch, which reads as broken rather
@@ -303,12 +332,18 @@ body > .gpt-panel {
   min-width: 0;
   height: var(--control, 32px);
 }
-/* The tools, five equal parts of the column. */
+/* The tools, as one cohesive group rather than six separate boxes — a shared
+   surface and a hairline between each, with only the group's own corners
+   rounded, the way a segmented control reads as one control. */
 #bidbot-bar .bb-tools {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  gap: var(--gap, 8px);
+  background: var(--sunken, #eef0f5);
+  border: 1px solid var(--line, #dcdce6);
+  border-radius: 10px;
+  overflow: hidden;
 }
+#bidbot-bar .bb-tools button + button { border-left: 1px solid var(--line, #dcdce6); }
 #bidbot-bar .bb-dot {
   flex: none;
   width: 8px;
@@ -341,25 +376,67 @@ body > .gpt-panel {
   margin-left: -6px;
   padding: 0;
   border-radius: 50%;
-  border: 2px solid var(--surface, #fff);
+  /* Thin, and the bar's own background rather than pure white — enough to
+     separate one overlapping circle from the next without reading as a
+     bright halo around a circle standing on its own (the only time it's
+     at all noticeable is where two overlap). */
+  border: 1px solid var(--surface, #fff);
   color: #fff;
   font-size: 12px;
   font-weight: 700;
   line-height: 24px;
   text-align: center;
   cursor: pointer;
-  transition: box-shadow 0.12s ease;
+  box-shadow: var(--lift, 0 1px 2px rgba(20, 20, 30, 0.14));
+  transition: box-shadow 0.12s ease, transform 0.12s ease;
+  /* The browser's own icon, as the circle's picture — see fillChoices.
+     Filling the circle (cover, not a padded inset) is what actually reads
+     as "this circle's picture is a logo", not a small sticker on a blank
+     one; border-radius on the button itself already keeps it round. */
+  background-color: var(--surface, #fff);
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
 }
 #bidbot-bar .bb-avatar.bb-new { font-size: 17px; font-weight: 600; line-height: 23px; }
 #bidbot-bar .bb-avatar:hover:not(:disabled),
-#bidbot-bar .bb-avatar:focus-visible { z-index: 3; outline: none; }
+#bidbot-bar .bb-avatar:focus-visible { z-index: 3; outline: none; transform: translateY(-1px); }
 #bidbot-bar .bb-avatar[aria-checked="true"] {
   z-index: 2;
   box-shadow: 0 0 0 2px var(--accent, #6a5fdb);
 }
+/* The circle right after a picked one would otherwise overlap it by the
+   same 6px as any other pair — harmless normally (whichever is later in
+   the stack just covers that sliver), but the picked circle is deliberately
+   boosted above everything (z-index:2, right above) so its ring reads
+   fully — which means it now also paints OVER the circle after it, cropping
+   that one instead where they overlap. Easing off the overlap there keeps
+   the picked ring intact without eating into its neighbour. */
+#bidbot-bar .bb-avatar[aria-checked="true"] + .bb-avatar { margin-left: -2px; }
 #bidbot-bar .bb-avatar:disabled { cursor: default; opacity: 1; }
 /* An Octo Browser profile: square, to tell it from a Chrome one. */
 #bidbot-bar .bb-avatar.bb-octo { border-radius: 7px; cursor: default; }
+/* The profile's own name, now that the circle's picture is its browser's
+   icon rather than a flat colour — a small badge in the corner, in the
+   colour the whole circle used to be. */
+#bidbot-bar .bb-avatar-badge {
+  position: absolute;
+  left: -3px;
+  top: -3px;
+  width: 14px;
+  height: 14px;
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  border: 1.5px solid var(--surface, #fff);
+  font-size: 8.5px;
+  font-weight: 700;
+  /* The palette is a light tint now, not a full-strength colour — white
+     text would all but disappear on it, so dark reads instead. */
+  color: #2a2a35;
+}
 /* The profile's name and its browser, under the circle the pointer is on. Lives on the page
    itself, not in the bar, so nothing in the bar can cover it. */
 #bidbot-tip {
@@ -376,6 +453,26 @@ body > .gpt-panel {
   pointer-events: none;
 }
 #bidbot-tip[hidden] { display: none; }
+#bb-mini-toast {
+  position: fixed;
+  z-index: 2147483647;
+  display: flex;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 11px 13px;
+  background: #1f2430;
+  color: #fff;
+  border-radius: 9px;
+  box-shadow: 0 6px 18px rgba(0, 0, 0, 0.28);
+  font: 500 12.5px/1.4 "Segoe UI", sans-serif;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 0.18s ease, transform 0.18s ease;
+}
+#bb-mini-toast[hidden] { display: none; }
+#bb-mini-toast.bb-mt-in { opacity: 1; transform: translateY(0); }
+#bb-mini-toast .bb-mt-icon { flex: none; margin-top: 1px; color: #2fb67c; }
+#bb-mini-toast .bb-mt-text { overflow-wrap: anywhere; }
 #bidbot-bar .bb-browser-name {
   flex: 1 1 120px;
   min-width: 0;
@@ -413,7 +510,7 @@ body > .gpt-panel {
 #bidbot-bar .bb-user,
 #bidbot-bar .bb-gpt,
 #bidbot-bar .bb-link,
-#bidbot-bar .bb-pin {
+#bidbot-bar .bb-pair-ext {
   width: 100%;
   /* A bit taller than the row's other, text-labelled buttons — the bigger
      icons below need the room, not just more icon crammed into the same
@@ -422,20 +519,45 @@ body > .gpt-panel {
   min-width: 0;
   padding: 0;
   font-size: 14px;
+  /* The group around them (.bb-tools) now draws the shared surface, border
+     and dividers — each button is just its icon and a hover state. */
+  background: transparent;
+  border: 0;
+  border-radius: 0;
+  /* Quieter than the bar's own text at rest — each icon earns its full
+     colour on hover/focus/active instead of all six shouting at once. */
+  color: var(--muted, #767685);
+  transition: background 0.14s ease, color 0.14s ease, transform 0.14s ease;
 }
-#bidbot-bar .bb-pin svg,
+#bidbot-bar .bb-tools button:hover:not(:disabled) {
+  background: var(--surface, #fff);
+  color: var(--accent, #6a5fdb);
+}
+#bidbot-bar .bb-tools button:hover:not(:disabled) svg,
+#bidbot-bar .bb-tools button:hover:not(:disabled) .bb-octo-mask { transform: scale(1.08); }
+#bidbot-bar .bb-tools button:active:not(:disabled) svg,
+#bidbot-bar .bb-tools button:active:not(:disabled) .bb-octo-mask { transform: scale(0.94); }
 #bidbot-bar .bb-octo-settings .bb-octo-mask,
 #bidbot-bar .bb-user svg,
 #bidbot-bar .bb-gpt svg,
-#bidbot-bar .bb-link svg { display: block; margin: auto; }
+#bidbot-bar .bb-link svg,
+#bidbot-bar .bb-pair-ext svg {
+  display: block;
+  margin: auto;
+  transition: transform 0.14s ease;
+}
+/* The one filled glyph among five outlined ones reads noticeably heavier at
+   the same box size — trimmed down so its visual weight matches the rest,
+   not just its bounding box. */
+#bidbot-bar .bb-gpt svg { width: 17px; height: 17px; }
 /* The Octo mascot's own silhouette, as a CSS mask rather than a full-colour
    image — a plain glyph in the same colour as the other icon buttons
-   (currentColor, via --fg), --accent once picked, the same as theirs (see
-   [aria-expanded="true"] below). */
+   (currentColor would be simplest, but a mask's background-color does not
+   follow it), --accent once picked or hovered, the same as theirs. */
 #bidbot-bar .bb-octo-mask {
-  width: 24px;
-  height: 24px;
-  background-color: var(--fg, #1d1d27);
+  width: 22px;
+  height: 22px;
+  background-color: var(--muted, #767685);
   -webkit-mask-image: var(--octo-mask-image);
   mask-image: var(--octo-mask-image);
   -webkit-mask-size: contain;
@@ -444,27 +566,14 @@ body > .gpt-panel {
   mask-repeat: no-repeat;
   -webkit-mask-position: center;
   mask-position: center;
+  transition: background-color 0.14s ease, transform 0.14s ease;
 }
+#bidbot-bar .bb-octo-settings:hover:not(:disabled) .bb-octo-mask,
 #bidbot-bar button.bb-octo-settings[aria-expanded="true"] .bb-octo-mask { background-color: var(--accent, #6a5fdb); }
 #bidbot-bar button.bb-octo-settings[aria-expanded="true"],
 #bidbot-bar button.bb-user[aria-expanded="true"],
 #bidbot-bar button.bb-link[aria-expanded="true"],
 #bidbot-bar button.bb-gpt[aria-expanded="true"] {
-  color: var(--accent, #6a5fdb);
-  background: var(--accent-soft, #ece9fb);
-  border-color: var(--accent-line, #c7bff3);
-}
-/* Moved into .bb-who, left of Connect — a plain icon-sized square there,
-   same height as Connect beside it rather than .bb-tools' 1/5-column share. */
-#bidbot-bar .bb-who .bb-rescan {
-  flex: none;
-  width: var(--control, 32px);
-  height: var(--control, 32px);
-  min-width: 0;
-  padding: 0;
-  font-size: 14px;
-}
-#bidbot-bar button.bb-pin[aria-pressed="true"] {
   color: var(--accent, #6a5fdb);
   background: var(--accent-soft, #ece9fb);
   border-color: var(--accent-line, #c7bff3);
@@ -531,8 +640,6 @@ function buildBar() {
     <span class="bb-dot" aria-hidden="true"></span>
     <div class="bb-browsers" role="radiogroup" aria-label="Browser profile to work in"></div>
     <span class="bb-browser-name"></span>
-    <button type="button" class="bb-rescan" title="Look for running browsers again" aria-label="Look for running browsers again">↻</button>
-    <button type="button" class="bb-connect bb-primary">Connect</button>
     </div>
     <div class="bb-tools">
     <button type="button" class="bb-octo-settings" title="Octo Browser Settings" aria-label="Octo Browser Settings" aria-expanded="false" aria-controls="octoPanel">
@@ -549,18 +656,19 @@ function buildBar() {
         <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>
       </svg>
     </button>
-    <button type="button" class="bb-link" title="Browser Profile" aria-label="Browser Profile" aria-expanded="false" aria-controls="linkPanel">
+    <button type="button" class="bb-link" title="Browser profiles (connector extension)" aria-label="Browser profiles (connector extension)" aria-expanded="false" aria-controls="linkPanel">
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none"
            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
         <path d="M10 13a5 5 0 0 0 7.5.5l3-3a5 5 0 0 0-7-7l-1.7 1.7"/>
         <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
       </svg>
     </button>
-    <button type="button" class="bb-pin" aria-pressed="true" title="Keep this window above other windows" aria-label="Pin on top">
-      <svg viewBox="0 0 24 24" width="19" height="19" aria-hidden="true" focusable="false" fill="none"
-           stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M12 17v5"/>
-        <path d="M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 2 2 0 0 0 0-4H8a2 2 0 0 0 0 4 1 1 0 0 1 1 1z"/>
+    <button type="button" class="bb-pair-ext" title="Pair a new browser profile's extension" aria-label="Pair a new browser profile's extension">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none"
+           stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M5 5H9.8A2.2 2.2 0 0 0 14.2 5H18A1 1 0 0 1 19 6V9.8A2.2 2.2 0 0 0 19 14.2V18A1 1 0 0 1 18 19H14.2A2.2 2.2 0 0 0 9.8 19H6A1 1 0 0 1 5 18V14.2A2.2 2.2 0 0 0 5 9.8V6A1 1 0 0 1 6 5Z"/>
+        <circle cx="16" cy="16" r="1.6"/>
+        <path d="M17.2 17.2L20.5 20.5"/>
       </svg>
     </button>
     </div>
@@ -588,14 +696,37 @@ function buildBar() {
 
   const browsersEl = bar.querySelector(".bb-browsers");
   const browserNameEl = bar.querySelector(".bb-browser-name");
-  const rescanEl = bar.querySelector(".bb-rescan");
   const tipEl = document.createElement("div");
   tipEl.id = "bidbot-tip";
   tipEl.setAttribute("role", "tooltip");
   tipEl.hidden = true;
   document.body.appendChild(tipEl);
-  const connectEl = bar.querySelector(".bb-connect");
-  const pinEl = bar.querySelector(".bb-pin");
+  // A toast anchored under whichever toolbar button it answers — the app's
+  // own tray-icon toast (main.js's showNotice) only ever shows while the
+  // panel is folded away, so it never appeared for an action taken with the
+  // panel open and in front of you, like this one.
+  const miniToastEl = document.createElement("div");
+  miniToastEl.id = "bb-mini-toast";
+  miniToastEl.setAttribute("role", "status");
+  miniToastEl.hidden = true;
+  miniToastEl.innerHTML = `<svg class="bb-mt-icon" viewBox="0 0 20 20" width="18" height="18" aria-hidden="true" focusable="false" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="8.5"/><path d="M6.2 10.3l2.4 2.4 5-5.4"/></svg><span class="bb-mt-text"></span>`;
+  document.body.appendChild(miniToastEl);
+  let miniToastTimer = null;
+  function showMiniToast(el, text) {
+    miniToastEl.querySelector(".bb-mt-text").textContent = text;
+    miniToastEl.hidden = false;
+    miniToastEl.classList.remove("bb-mt-in");
+    void miniToastEl.offsetWidth; // restart the enter animation on a repeat click
+    miniToastEl.classList.add("bb-mt-in");
+    const at = el.getBoundingClientRect();
+    const w = Math.min(260, window.innerWidth - 8);
+    miniToastEl.style.width = `${w}px`;
+    const left = Math.max(4, Math.min(window.innerWidth - w - 4, at.left + at.width / 2 - w / 2));
+    miniToastEl.style.left = `${left}px`;
+    miniToastEl.style.top = `${at.bottom + 8}px`;
+    clearTimeout(miniToastTimer);
+    miniToastTimer = setTimeout(() => (miniToastEl.hidden = true), 6000);
+  }
   const statusEl = bar.querySelector(".bb-status");
 
   let choices = [];
@@ -606,9 +737,6 @@ function buildBar() {
 
   const choice = () => choices.find((c) => c.id === chosen) || null;
 
-  // The browser's name: "Google Chrome", "Microsoft Edge", or "Google Chrome
-  // 142" for one the app starts.
-  const fullName = (c) => String(c.browser || String(c.label || "?").split(" — ")[0]);
   const letterOf = (name) => (String(name).match(/[\p{L}\p{N}]/u)?.[0] || "?").toUpperCase();
 
   // One circle per profile: each profile with a window open in a running
@@ -617,22 +745,19 @@ function buildBar() {
   // A circle's key is its browser's id and the profile's folder.
   const SEP = "\u0001";
   const keyOf = (id, dir = "") => `${id}${SEP}${dir}`;
-  // Browser profile -> bid profile, by circle key. With any profile linked,
-  // only linked ones get a circle, within Chrome and within Octo Browser each:
-  // a folder can hold many profiles. A running Octo profile always has one.
-  // An Octo profile that is not actually running has no real connection to
-  // pick, so it never gets a circle here, linked or not.
+  // The bar only ever shows profiles the connector extension is already
+  // paired with — there is no other way to be a circle here. Picking one
+  // never "connects" anything (the extension's socket is already live the
+  // moment it's paired); it just makes that profile the one driving the
+  // panel, and carries over whatever bid profile is linked to it
+  // (syncLinkedProfile, on the main process side).
   let links = {};
-  const profileItems = (list) => {
-    const items = allProfileItems(list).filter((item) => !(item.c.octo && item.c.closed));
-    const keys = Object.keys(links);
-    const narrowed = keys.some((key) => !key.startsWith("octo:"));
-    const octoNarrowed = keys.some((key) => key.startsWith("octo:"));
-    return items.filter((item) => {
-      const linked = links[item.key] != null;
-      return item.c.octo ? !octoNarrowed || linked : !narrowed || linked;
-    });
-  };
+  // Only a profile whose extension is actually connected right now shows up
+  // here — at all, bar and Browser Profile panel alike. A paired profile that
+  // has gone offline (never opened yet, or closed) is still remembered by the
+  // app (so its name/order is kept — see extChoices in main.js), it just has
+  // no circle or row to show until its extension is live again.
+  const profileItems = (list) => allProfileItems(list).filter((item) => item.c.ext === true && item.c.online);
   function allProfileItems(list) {
     const items = [];
     for (const c of list.filter((x) => x.group === "running")) {
@@ -651,18 +776,33 @@ function buildBar() {
     }
     return items;
   }
-  // The circle picked: the browser picked, and in a running one its profile.
+  // The circle picked. A choice the app is still holding onto internally
+  // but that isn't one of the extension-paired profiles the bar shows
+  // (e.g. a CDP pick left over from before anything was paired) is never
+  // "picked" here — nothing above has a circle for it.
   function pickedKey() {
     const c = choice();
-    if (!c) return null;
-    if (c.mode !== "attach") return keyOf(c.id);
+    if (!c || !c.ext) return null;
     return c.profile ? keyOf(c.id, c.profile.dir) : null;
   }
   // A colour of its own per profile, kept from one scan to the next.
-  const AVATAR_COLOURS = ["#6a5fdb", "#12915f", "#d6395a", "#d9822b", "#2b7bd9", "#8a4fbf", "#1f9aa8", "#b5527a"];
+  // Lighter tints of the same hues — the badge is a small accent next to a
+  // full-colour browser icon now, not the whole circle's own colour, so it
+  // reads better softened than at full saturation; the badge's own text
+  // colour switches to dark alongside these (see .bb-avatar-badge).
+  const AVATAR_COLOURS = ["#b3a8f0", "#7fd1ac", "#f29bb0", "#f0b670", "#8fbef0", "#c3a0e8", "#7ecbd6", "#e0a0bd"];
+  // Every profile its own colour from the palette below — or was meant to:
+  // a plain `(h*31+c)>>>0` rolling hash has its weakest bits at the bottom,
+  // and `% 8` reads exactly those, so every installId (a long, same-shaped
+  // UUID) landed on the same slot — every circle came out identically
+  // purple. One xorshift-style mixing step before the modulo spreads the
+  // high bits down first, so the low bits actually vary again.
   function colourOf(id) {
     let h = 0;
     for (const ch of String(id)) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+    h = (h ^ (h >>> 16)) >>> 0;
+    h = (h * 0x45d9f3b) >>> 0;
+    h = (h ^ (h >>> 16)) >>> 0;
     return AVATAR_COLOURS[h % AVATAR_COLOURS.length];
   }
 
@@ -673,15 +813,38 @@ function buildBar() {
     chosen = id;
     browsersEl.replaceChildren();
     const picked = pickedKey();
-    for (const item of profileItems(list)) {
+    // The bar is for working in a profile, which needs a bid profile linked
+    // to drive it — an unlinked one has nothing to pick it for yet, so it
+    // stays out of the bar entirely (still offered, same as ever, in the
+    // Browser Profile panel below, which is where it gets linked in the
+    // first place — see renderLinkRows, which uses the unfiltered list).
+    for (const item of profileItems(list).filter((it) => links[it.key])) {
       const b = document.createElement("button");
       b.type = "button";
       b.className = "bb-avatar";
       b.dataset.key = item.key;
-      b.textContent = item.mark || letterOf(item.name);
-      if (item.mark) b.classList.add("bb-new");
+      if (item.mark) {
+        // "New window": no real profile to show a browser icon for — the
+        // plain "+" on a flat colour, as before.
+        b.textContent = item.mark;
+        b.classList.add("bb-new");
+        b.style.background = colourOf(item.key);
+      } else {
+        // Which browser this profile actually runs in, as the circle's own
+        // picture — Octo's own icon for an Octo profile, Chrome's otherwise
+        // (every paired profile today is a Chrome-based extension install;
+        // nothing yet distinguishes Edge/Brave specifically — see colourOf's
+        // badge below for telling same-browser profiles apart instead). The
+        // profile's name still gets its own small badge, in its own colour.
+        b.style.backgroundImage = `url('${item.c.octo ? OCTO_ICON : CHROME_ICON}')`;
+        const badge = document.createElement("span");
+        badge.className = "bb-avatar-badge";
+        badge.textContent = letterOf(item.name);
+        badge.style.background = colourOf(item.key);
+        badge.setAttribute("aria-hidden", "true");
+        b.appendChild(badge);
+      }
       if (item.c.octo) b.classList.add("bb-octo");
-      b.style.background = colourOf(item.key);
       b.setAttribute("role", "radio");
       b.setAttribute("aria-checked", String(item.key === picked));
       b.setAttribute("aria-label", item.tip);
@@ -700,7 +863,32 @@ function buildBar() {
     render(last);
   }
 
-  // Centred under the circle, kept inside the window.
+  // The app's one connector key — the same value every time, for every
+  // profile's installed jobright-monitor extension to use. Shown as a toast
+  // right under this button, not the app's tray-icon one (main.js's
+  // showNotice): that one only ever shows while the panel is folded away,
+  // so it never appeared for an action taken with the panel open in front
+  // of you, like this one always is. Plain, spoken sentences, not a dash
+  // stitching two clauses together. Copied to the clipboard too, since it
+  // has to be pasted into the side panel's first-run banner.
+  bar.querySelector(".bb-pair-ext").addEventListener("click", async (e) => {
+    const btn = e.currentTarget;
+    const reply = await ipcRenderer.invoke("app:newPairingToken").catch(() => null);
+    if (!reply?.token) {
+      showMiniToast(btn, "Couldn't get a connector key. Please try again.");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(reply.token);
+      showMiniToast(btn, "Copied your connector key. Paste it into the new profile's side panel.");
+    } catch {
+      showMiniToast(btn, `Your connector key is ${reply.token}. Paste it into the new profile's side panel.`);
+    }
+  });
+
+  // Centred under the circle, kept inside the window — a short hover label
+  // (a profile's name), nothing longer lives here any more (the connector
+  // key is the app's own toast now, see the bb-pair-ext handler above).
   function showTip(el, text) {
     tipEl.textContent = text;
     tipEl.hidden = false;
@@ -738,7 +926,12 @@ function buildBar() {
       window.bidbotDesktop.octo = octo;
       window.dispatchEvent(new Event("bidbot-octo-changed"));
     }
-    const c = choice();
+    // A choice the app is still holding onto internally but that isn't an
+    // extension-paired profile (nothing is paired yet, or settings still
+    // remembers a CDP pick from before this bar went extension-only) is
+    // never shown as picked — there is no circle for it to match, so
+    // showing its name here would read as "picked" with nothing selected.
+    const c = choice()?.ext ? choice() : null;
     const attach = c?.mode === "attach";
     const needsDebug = attach && !c.debug;
     const needsProfile = attach && !needsDebug && !c.profile;
@@ -746,27 +939,20 @@ function buildBar() {
 
     bar.dataset.state = state;
     bar.dataset.error = s.error && s.state === "disconnected" && state !== "waiting" ? "1" : "0";
-    for (const b of browsersEl.children) b.disabled = s.state !== "disconnected";
+    // No Connect/Disconnect button any more — a circle is both the picker
+    // and the control: pick one to work in it, pick the one already picked
+    // again to stop. Only the OTHER circles are disabled while one is mid
+    // connect/waiting, so that one stays clickable to cancel it.
+    const picked = pickedKey();
+    for (const b of browsersEl.children) b.disabled = (s.state === "connecting" || state === "waiting") && b.dataset.key !== picked;
     // Only the profile's name: which browser it is in is the circle's business.
-    browserNameEl.textContent = !c ? "" : attach ? c.profile?.name || "" : "New window";
+    browserNameEl.textContent = c ? c.profile?.name || "" : "";
     browserNameEl.title = c?.detail || "";
-    rescanEl.disabled = s.state !== "disconnected";
-    // While a connection is being made, or waited for, it can be stopped.
-    const stoppable = s.state === "connecting" || state === "waiting";
-    connectEl.disabled = s.state === "disconnected" && !stoppable && needsProfile;
-    connectEl.textContent =
-      s.state === "connected" ? "Disconnect"
-        : stoppable ? "Stop"
-          : needsDebug && !c.octo ? "Turn on debugging"
-            : "Connect";
-    connectEl.classList.toggle("bb-primary", s.state !== "connected" && !stoppable);
-    connectEl.classList.toggle("bb-stop", stoppable);
-    if (typeof s.alwaysOnTop === "boolean") pinEl.setAttribute("aria-pressed", String(s.alwaysOnTop));
 
     const name = c?.browser || c?.label || "the browser";
     if (s.note !== undefined) note = s.note;
-    // Connected and connecting say nothing more — the dot and the Connect
-    // button say it — unless settings were just copied from the extension.
+    // Connected and connecting say nothing more — the dot says it — unless
+    // settings were just copied from the extension.
     statusEl.textContent =
       s.state === "connected"
         ? note || ""
@@ -780,17 +966,15 @@ function buildBar() {
               ? `Not connected — ${s.error}`
               : needsDebug && c.octo
                 ? c.closed
-                  ? `${c.profile.name} is not running. Start it in Octo Browser, then click Connect.`
-                  : `${c.profile.name} is open, but its remote debugging is off. Click Connect to see how to turn it on.`
+                  ? `${c.profile.name} is not running. Start it in Octo Browser, then click its circle.`
+                  : `${c.profile.name} is open, but its remote debugging is off. Click its circle to see how to turn it on.`
               : needsDebug
-                ? `${name} is running, but its remote debugging is off. Click “Turn on debugging”.`
+                ? `${name} is running, but its remote debugging is off. Click its circle to turn it on.`
                 : needsProfile
                   ? `Pick the ${name} profile Bid Bot should work in — click its circle.`
                   : attach
                   ? ""
-                  : !choices.length
-                    ? "No Google Chrome found on this PC. Install it from google.com/chrome."
-                    : "Not connected. Pick a profile and click Connect, or just press Start.";
+                  : "No browser profile is paired with the connector extension yet — pair one from the connector-key button, then its circle shows up here.";
     statusEl.hidden = !statusEl.textContent;
   }
 
@@ -904,9 +1088,12 @@ function buildBar() {
     const names = [...new Set([...(octo.allFolders || []).map((f) => f.name), ...savedNames])].sort((a, b) => a.localeCompare(b));
     const folders = document.createElement("select");
     folders.id = "octoFolder";
-    folders.append(new Option(names.length ? "— Select —" : "No folders found — save a token first", ""));
+    if (!names.length) folders.append(new Option("No folders found — save a token first", ""));
     for (const name of names) folders.append(new Option(name, name));
-    if (savedNames[0] && names.includes(savedNames[0])) folders.value = savedNames[0];
+    // The saved name if the list still carries it — or, with nothing saved
+    // yet, the first one offered, so the picker reads as a real folder
+    // rather than a "— Select —" prompt.
+    folders.value = savedNames[0] && names.includes(savedNames[0]) ? savedNames[0] : names[0] || "";
     const readFolders = () => folders.value;
     row(field("Octo API token", token), field("Folder name", folders));
 
@@ -972,20 +1159,134 @@ function buildBar() {
     return row;
   }
 
+  // Browser Profile used to be its own panel (link a bid profile to a CDP
+  // or Octo profile) beside a separate "Run several profiles at once" one
+  // (pick which paired profile is active). Now that the bar only shows
+  // connector-paired profiles at all, both panels acted on the same list,
+  // so they're one: every row here both picks a bid profile for its
+  // browser profile and lets you make it the active one.
+  const linkSelects = new Map();
+
+  function linkRow(item, bidProfiles) {
+    const row = document.createElement("div");
+    row.className = "lp-row";
+    // profileStatuses only has an entry once this profile has an engine
+    // (picked at least once this run) — until then, item.c.online (straight
+    // from the live roster) is the only signal of whether its socket is
+    // actually up right now; the row itself always shows (see main.js's
+    // extChoices — presence here never depends on either of these).
+    const status = profileStatuses.get(item.key);
+    const ready = status ? status.state !== "disconnected" : item.c.online;
+    row.dataset.state = ready ? "connected" : "disconnected";
+
+    const name = document.createElement("span");
+    name.className = "lp-name";
+    name.title = item.name;
+    const dot = document.createElement("span");
+    dot.className = "lp-dot";
+    dot.setAttribute("aria-hidden", "true");
+    const nameText = document.createElement("span");
+    nameText.className = "lp-name-text";
+    nameText.textContent = item.name;
+    name.append(dot, nameText);
+
+    const select = document.createElement("select");
+    select.setAttribute("aria-label", `Bid profile for ${item.name}`);
+    bidOptions(select, bidProfiles, links[item.key]);
+    linkSelects.set(item.key, select);
+
+    const isPicked = item.key === pickedKey();
+    const pending = pendingProfiles.has(item.key);
+    const selectBtn = document.createElement("button");
+    selectBtn.type = "button";
+    selectBtn.className = "lp-select";
+    selectBtn.disabled = isPicked || pending;
+    selectBtn.textContent = pending ? "…" : isPicked ? "In use" : "Select";
+    selectBtn.addEventListener("click", async () => {
+      pendingProfiles.add(item.key);
+      renderLinkRows(bidProfiles);
+      await selectExtProfile(item);
+      pendingProfiles.delete(item.key);
+      renderLinkRows(bidProfiles);
+    });
+
+    const log = document.createElement("div");
+    log.className = "lp-log";
+    const logText = status?.error || profileLogs.get(item.key) || "";
+    log.textContent = logText;
+    log.hidden = !logText;
+
+    row.append(name, select, selectBtn, log);
+    return row;
+  }
+
+  // Picking a row (Select) works exactly like clicking its circle in the
+  // bar above (app:chooseProfile) — there is no connect-profile/
+  // disconnect-profile here any more: an extension-mode profile's socket
+  // is already live the moment it's paired, so "picking" it just makes it
+  // the one driving the panel.
+  async function selectExtProfile(item) {
+    const reply = await ipcRenderer.invoke("app:chooseProfile", item.c.id, item.c.profile?.dir);
+    if (!reply.ok) {
+      profileLogs.set(item.key, reply.error || "could not select");
+      return;
+    }
+    fillChoices(reply.choices, reply.choice);
+    render({ ...last, error: null });
+    pickedByHand = true;
+    await connectCurrent();
+  }
+
+  // Redraws just the rows (status dots, Select buttons, log lines) from
+  // what is already loaded, without re-fetching the bid profile list —
+  // cheap enough to call on every status push.
+  let lastBidProfiles = [];
+  function renderLinkRows(bidProfiles = lastBidProfiles) {
+    lastBidProfiles = bidProfiles;
+    const rows = profileItems(choices);
+    const head = linkPanel.querySelector(".lp-head");
+    linkPanel.querySelectorAll(".lp-row").forEach((el) => el.remove());
+    linkPanel.querySelectorAll(".hint").forEach((el) => el.remove());
+    linkSelects.clear();
+    if (!rows.length) {
+      const msg = linkMessage("No browser profile has the connector extension paired yet — pair one from the connector-key button.");
+      if (head) head.after(msg);
+      else linkPanel.prepend(msg);
+      return;
+    }
+    let after = head;
+    for (const item of rows) {
+      const row = linkRow(item, bidProfiles);
+      if (after) after.after(row);
+      else linkPanel.prepend(row);
+      after = row;
+    }
+  }
+
+  // Everything here is fetched before the panel's own DOM is touched: opening
+  // it (or refreshing it in the background, e.g. after Octo profiles load)
+  // never flashes a spinner over whatever it last showed — the old table
+  // stays up, exactly as it was, until a new one is ready to replace it in
+  // one go. A fetch failure leaves that old table alone too, rather than
+  // wiping a working display over a transient hiccup; only a first-ever
+  // load with nothing to show yet says so.
   async function fillLinkPanel() {
-    linkPanel.replaceChildren(loadingSpinner("Loading Octo and browser profiles…"));
-    // What is running now, and what Octo has ready, Octo's profiles first.
-    const octo = await ipcRenderer.invoke("app:octoRefresh");
+    const hadContent = linkPanel.children.length > 0;
+    if (!hadContent) linkPanel.replaceChildren(loadingSpinner("Loading browser and bid profiles…"));
+
     const scan = await ipcRenderer.invoke("app:scan");
+    const nextLinks = (await ipcRenderer.invoke("app:links").catch(() => links)) || {};
+    const list = await ipcRenderer.invoke("list-profiles").catch(() => []);
+    const reply = await ipcRenderer.invoke("app:getProfiles").catch((err) => ({ ok: false, error: err.message }));
+
     fillChoices(scan.choices, chosen && scan.choices.some((c) => c.id === chosen) ? chosen : scan.choice);
-    const rows = allProfileItems(choices).filter((item) => item.c.mode === "attach");
-    // Only the Octo profiles actually running now — one not open has no tab
-    // to link a bid profile to yet, and only clutters the list until it is.
-    const octoRows = rows.filter((item) => item.c.octo && !item.c.closed);
-    const browserRows = rows.filter((item) => !item.c.octo);
-    const reply = await ipcRenderer.invoke("rt:send", { type: "GET_PROFILES" }).catch((err) => ({ ok: false, error: err.message }));
-    linkPanel.replaceChildren(); // the loading spinner's done its job
-    if (!reply?.ok) return linkPanel.append(linkMessage(`Could not load the bid profiles: ${reply?.error || "no answer"}`));
+    links = nextLinks;
+    for (const p of list) profileStatuses.set(p.id, { ...p, profileId: p.id });
+
+    if (!reply?.ok) {
+      if (!hadContent) linkPanel.replaceChildren(linkMessage(`Could not load the bid profiles: ${reply?.error || "no answer"}`));
+      return;
+    }
 
     const head = document.createElement("div");
     head.className = "lp-head";
@@ -995,57 +1296,6 @@ function buildBar() {
       label.textContent = text;
       head.append(label);
     }
-    const selects = new Map();
-    // The browser's own icon stands for "Octo Browser" / "Google Chrome"
-    // now — not Edge, Brave, or one of Chrome's own other channels
-    // (Beta/Dev/Canary), which still get the name itself, as before.
-    const browserIcon = (c) => {
-      const browserLabel = fullName(c);
-      return browserLabel === "Octo Browser" ? OCTO_ICON : browserLabel === "Google Chrome" ? CHROME_ICON : "";
-    };
-    const addRow = (item) => {
-      const row = document.createElement("div");
-      row.className = "lp-row";
-      const name = document.createElement("span");
-      name.className = "lp-name";
-      name.title = item.name;
-      const browserLabel = fullName(item.c);
-      const icon = browserIcon(item.c);
-      if (icon) {
-        const img = document.createElement("img");
-        img.src = icon;
-        img.alt = browserLabel;
-        img.title = browserLabel;
-        img.className = "lp-browser-icon";
-        name.append(img);
-      }
-      const nameText = document.createElement("span");
-      nameText.className = "lp-name-text";
-      nameText.textContent = item.name;
-      name.append(nameText);
-      const select = document.createElement("select");
-      select.setAttribute("aria-label", `Bid profile for ${item.name}`);
-      bidOptions(select, reply.profiles, links[item.key]);
-      selects.set(item.key, select);
-      row.append(name, select);
-      linkPanel.append(row);
-    };
-
-    if (octoRows.length || browserRows.length) linkPanel.append(head);
-    if (octoRows.length) octoRows.forEach(addRow);
-    else {
-      linkPanel.append(
-        linkMessage(
-          octo.count === 0
-            ? "Those folders have no profiles."
-            : octo.folders
-              ? "No Octo Browser profile is running — start one in Octo Browser."
-              : "No folder set — open Octo Browser Settings (the Octo button) to pick one."
-        )
-      );
-    }
-    if (browserRows.length) browserRows.forEach(addRow);
-    else linkPanel.append(linkMessage("No browser profile is open."));
 
     const actions = document.createElement("div");
     actions.className = "controls form-actions";
@@ -1056,7 +1306,7 @@ function buildBar() {
     save.addEventListener("click", async () => {
       // Links of profiles not open now are kept.
       const next = { ...links };
-      for (const [key, select] of selects) {
+      for (const [key, select] of linkSelects) {
         if (select.value) next[key] = Number(select.value);
         else delete next[key];
       }
@@ -1064,11 +1314,11 @@ function buildBar() {
       profileChanged();
       showLinkPanel(false);
       fillChoices(choices, chosen);
-      // The profile being worked in may no longer have a circle.
-      const first = profileItems(choices)[0];
-      if (first && !profileItems(choices).some((item) => item.key === pickedKey())) pick(first.key);
     });
     actions.append(save);
+
+    linkPanel.replaceChildren(head);
+    renderLinkRows(reply.profiles);
     linkPanel.append(actions);
   }
 
@@ -1129,10 +1379,30 @@ function buildBar() {
 
   linkButton.addEventListener("click", () => showLinkPanel(linkPanel.hidden));
 
+  // Kept current by app:octoState, pushed the moment main.js's own refresh —
+  // started once at launch, not on each open — actually finishes (see
+  // main.js's refreshOctoFoldersAndPush). Connecting an Octo Browser profile
+  // is just a button click away in Octo itself; there is nothing here that
+  // takes meaningfully long to "load" once that one background refresh has
+  // landed, so opening this panel again is never itself a reason to wait.
+  let lastOcto = null;
+  ipcRenderer.on("app:octoState", (_e, octo) => {
+    lastOcto = octo;
+    if (!octoPanel.hidden) octoPanel.replaceChildren(octoSettings(octo));
+  });
+
+  // draft is only ever passed from an explicit Load profiles/Save click
+  // (below) — that one keeps its own request and its own "Loading…" button
+  // text, which already says something is happening; a plain open never
+  // does, it just shows whatever app:octoState last pushed.
   async function fillOctoPanel(draft) {
-    octoPanel.replaceChildren(loadingSpinner("Loading Octo Browser settings…"));
-    const octo = await ipcRenderer.invoke("app:octoRefresh");
-    octoPanel.replaceChildren(octoSettings(octo, draft));
+    if (draft || !lastOcto) {
+      octoPanel.replaceChildren(loadingSpinner("Loading Octo Browser settings…"));
+      const octo = await ipcRenderer.invoke("app:octoRefresh");
+      octoPanel.replaceChildren(octoSettings(octo, draft));
+      return;
+    }
+    octoPanel.replaceChildren(octoSettings(lastOcto));
   }
 
   function showOctoPanel(open) {
@@ -1152,6 +1422,55 @@ function buildBar() {
 
   octoButton.addEventListener("click", () => showOctoPanel(octoPanel.hidden));
 
+  // -------------------------------------------------------------------------
+  // Multiple Profiles: one row per profile that is, or could be, connected
+  // at once — Connect/Disconnect here only ever touches that one profile's
+  // own engine (main.js's connect-profile/disconnect-profile), never the
+  // profile picked in the bar above, so both can run side by side.
+  // -------------------------------------------------------------------------
+
+  const profileStatuses = new Map(); // profile id -> last app:profileStatus
+  const profileLogs = new Map(); // profile id -> last rt:profileMessage text
+  const pendingProfiles = new Set(); // ids with a connect/disconnect in flight
+
+  // A one-line gloss of a background.js status message — not a copy of the
+  // main status line's own, more detailed read of these (see sidepanel.js),
+  // just enough to see a second profile's run is doing something.
+  function logLineFor(message) {
+    if (!message || typeof message !== "object") return null;
+    switch (message.type) {
+      case "FEED_STATUS":
+        return message.status?.error ? `feed: ${message.status.error}` : message.status?.streaming === false ? "feed stopped" : "reading the feed…";
+      case "BUILD_STARTED":
+        return `building ${message.count} job${message.count === 1 ? "" : "s"}…`;
+      case "BATCH_CLEARED":
+        return `batch ${message.batch} done (${message.done}/${message.size})`;
+      case "FEED_DONE":
+        return `feed done — ${message.reason || ""}`.trim();
+      case "DETAIL_STATUS":
+        return message.status?.active ? `${message.status.active.stage}: ${message.status.active.title}` : null;
+      case "MANUAL_STATUS":
+        return `${message.stage}${message.profile ? ` (${message.profile})` : ""}`;
+      case "TERM_STARTED":
+        return `searching “${message.term}” (${message.index + 1}/${message.total})`;
+      case "RECRUITER_SEND_STATUS":
+        return message.stage || null;
+      default:
+        return null;
+    }
+  }
+
+  ipcRenderer.on("rt:profileMessage", (_e, { profileId, message }) => {
+    const line = logLineFor(message);
+    if (line) profileLogs.set(profileId, line);
+    if (!linkPanel.hidden) renderLinkRows();
+  });
+  ipcRenderer.on("app:profileStatus", (_e, status) => {
+    profileStatuses.set(status.profileId, status);
+    pendingProfiles.delete(status.profileId);
+    if (!linkPanel.hidden) renderLinkRows();
+  });
+
   // The panel's Recruiter Bid list follows the bid profile.
   const profileChanged = () => window.dispatchEvent(new Event("bidbot-profile-changed"));
 
@@ -1168,48 +1487,14 @@ function buildBar() {
   }
 
   let pickedByHand = false; // a pick made before the first scan has answered
-  // A circle picks its browser and, in a running one, the profile to work in.
-  async function pick(key) {
-    if (last.state !== "disconnected") return;
-    pickedByHand = true;
-    waitingFor = null;
-    if (key === pickedKey()) return;
-    const [id, dir] = key.split(SEP);
-    const c = choices.find((x) => x.id === id);
-    if (!c) return;
-    if (c.mode === "attach") {
-      // Shown picked at once; the app's own answer follows.
-      const profile = c.profiles.find((p) => p.dir === dir);
-      fillChoices(choices.map((x) => (x === c ? { ...x, profile } : x)), id);
-      render({ ...last, error: null });
-      const reply = await ipcRenderer.invoke("app:chooseProfile", id, dir);
-      if (reply.ok) fillChoices(reply.choices, reply.choice);
-      else render({ ...last, error: reply.error });
-      profileChanged();
-      return;
-    }
-    fillChoices(choices, id);
-    render({ ...last, error: null });
-    await ipcRenderer.invoke("app:choose", id);
-    profileChanged();
-  }
-
-  rescanEl.addEventListener("click", async () => {
-    statusEl.textContent = "Looking for running browsers…";
-    statusEl.hidden = false;
-    const s = await ipcRenderer.invoke("app:scan");
-    fillChoices(s.choices, s.choice);
-  });
-
-  let stopping = false; // Stop pressed: the connect it ended is no error
-  connectEl.addEventListener("click", async () => {
-    if (last.state !== "disconnected" || waitingFor) {
-      stopping = last.state === "connecting";
-      waitingFor = null;
-      render(await ipcRenderer.invoke("app:disconnect"));
-      return;
-    }
-    stopping = false;
+  // Connects whichever profile is picked right now — called right after a
+  // pick (below), with no separate Connect click: a circle is clicked to
+  // work in that profile, not merely to select it. Every circle is an
+  // extension-paired profile (c.debug is always true for one), so this
+  // never takes the CDP "turn on debugging" branch in practice — it's the
+  // same connectCurrent the rest of the app (Start, reconnection) already
+  // calls, just never exercising that branch here.
+  async function connectCurrent() {
     const c = choice();
     if (c?.mode === "attach" && !c.debug) {
       const reply = await ipcRenderer.invoke("app:enableDebug");
@@ -1222,25 +1507,56 @@ function buildBar() {
     }
     render({ state: "connecting" });
     const reply = await ipcRenderer.invoke("app:connect");
-    if (!reply.ok && !stopping) render({ state: "disconnected", error: reply.error });
-  });
+    if (!reply.ok) render({ state: "disconnected", error: reply.error });
+  }
 
-  pinEl.addEventListener("click", async () => {
-    const on = pinEl.getAttribute("aria-pressed") !== "true";
-    pinEl.setAttribute("aria-pressed", String(await ipcRenderer.invoke("app:onTop", on)));
-  });
+  // Every circle here is a connector-extension-paired profile (profileItems
+  // filters to c.ext === true) — there is no "connect" to do: the
+  // extension's socket is already live the moment it's paired. Picking one
+  // just makes it the profile driving the panel (app:chooseProfile), which
+  // also carries over whatever bid profile is linked to it
+  // (syncLinkedProfile, main process side). Picking the one already picked
+  // again does nothing — there is nothing to disconnect.
+  async function pick(key) {
+    if (key === pickedKey()) return;
+    const [id, dir] = key.split(SEP);
+    const c = choices.find((x) => x.id === id);
+    if (!c || !c.ext) return;
+    pickedByHand = true;
+    const profile = c.profiles.find((p) => p.dir === dir);
+    fillChoices(choices.map((x) => (x === c ? { ...x, profile } : x)), id);
+    render({ ...last, error: null });
+    const reply = await ipcRenderer.invoke("app:chooseProfile", id, dir);
+    if (reply.ok) fillChoices(reply.choices, reply.choice);
+    else {
+      render({ ...last, error: reply.error });
+      profileChanged();
+      return;
+    }
+    profileChanged();
+    // The Browser Profile panel's own "In use" button otherwise only
+    // catches up with a pick made here once some other status event
+    // happens to fire — immediate, rather than "eventually".
+    if (!linkPanel.hidden) renderLinkRows();
+    await connectCurrent();
+  }
+
+  // The circle list refreshes itself — no Refresh button. A newly opened
+  // or closed profile shows up within a few seconds; a pick in progress
+  // (fillChoices/render above) is never clobbered, same as app:choices.
+  function applyChoices(s) {
+    const keep = chosen && s.choices.some((c) => c.id === chosen) ? chosen : s.choice;
+    fillChoices(s.choices, keep);
+  }
+  setInterval(() => {
+    ipcRenderer.invoke("app:scan").then(applyChoices);
+  }, 8000);
 
   ipcRenderer.on("app:status", (_e, s) => {
     if (s.state !== "disconnected") waitingFor = null;
     render(s);
   });
-  ipcRenderer.on("app:choices", (_e, s) => {
-    // The list is refreshed, not the choice: a pick made a moment ago is left
-    // alone. What is picked stays picked, even if the refresh was sent
-    // before that pick was saved; only a browser that has gone falls back.
-    const keep = chosen && s.choices.some((c) => c.id === chosen) ? chosen : s.choice;
-    fillChoices(s.choices, keep);
-  });
+  ipcRenderer.on("app:choices", (_e, s) => applyChoices(s));
 
   // The first scan takes a second or two. A browser picked meanwhile stays
   // picked; the scan only fills in the list around it.
@@ -1289,7 +1605,81 @@ function watchFinishedActions() {
   }
 }
 
+// Shown the instant the panel loads, over whatever half-populated state the
+// page is in until its one startup round trip (app:state, see main.js) has
+// actually finished loading everything already stored — a browser scan, the
+// collector's bid profiles, which bid profile is linked to which browser
+// profile, Octo Browser's folders. Nothing it waits on needs a person to type
+// something in first (an API key, say): those stay blank either way, so
+// there is nothing here that could wait forever on one. The 12s fallback
+// below is only for the case something else goes wrong.
+function createSplash() {
+  const style = document.createElement("style");
+  style.textContent = `
+#bb-splash {
+  position: fixed; inset: 0; z-index: 2147483000;
+  display: flex; flex-direction: column; align-items: center; justify-content: center;
+  gap: 14px;
+  background: linear-gradient(180deg, #ffffff 0%, #f3f1fc 100%);
+  transition: opacity 0.35s ease;
+}
+#bb-splash.bb-splash-gone { opacity: 0; pointer-events: none; }
+#bb-splash .bb-splash-logo { width: 64px; height: 64px; filter: drop-shadow(0 2px 10px rgba(106, 95, 219, 0.25)); }
+#bb-splash .bb-splash-name { font: 700 15px/1.2 "Segoe UI", sans-serif; color: #2c2c3a; letter-spacing: 0.2px; }
+#bb-splash .bb-splash-name b { color: var(--accent, #6a5fdb); }
+#bb-splash .bb-splash-track {
+  width: 190px; height: 5px; border-radius: 3px; overflow: hidden;
+  background: var(--sunken, #eef0f5); border: 1px solid var(--line, #dcdce6);
+}
+#bb-splash .bb-splash-fill {
+  height: 100%; width: 0%; border-radius: inherit;
+  background: linear-gradient(90deg, #8a7ffb, var(--accent, #6a5fdb));
+  transition: width 0.3s ease;
+}
+#bb-splash .bb-splash-pct { font: 600 11.5px/1 "Segoe UI", sans-serif; color: var(--accent, #6a5fdb); font-variant-numeric: tabular-nums; }
+#bb-splash .bb-splash-label { font: 500 11px/1.3 "Segoe UI", sans-serif; color: var(--muted, #767685); min-height: 14px; }
+`;
+  document.head.appendChild(style);
+
+  const splash = document.createElement("div");
+  splash.id = "bb-splash";
+  splash.setAttribute("role", "status");
+  splash.setAttribute("aria-label", "Loading your configuration");
+  splash.innerHTML = `
+    <img class="bb-splash-logo" alt="" src="${LOGO}">
+    <span class="bb-splash-name"><b>Valiant Sisu</b> Bid Bot</span>
+    <div class="bb-splash-track"><div class="bb-splash-fill"></div></div>
+    <span class="bb-splash-pct">0%</span>
+    <span class="bb-splash-label">Loading your configuration…</span>`;
+  document.body.prepend(splash);
+
+  const fillEl = splash.querySelector(".bb-splash-fill");
+  const pctEl = splash.querySelector(".bb-splash-pct");
+  const labelEl = splash.querySelector(".bb-splash-label");
+  let done = false;
+
+  function dismiss() {
+    if (done) return;
+    done = true;
+    clearTimeout(fallback);
+    splash.classList.add("bb-splash-gone");
+    setTimeout(() => splash.remove(), 400);
+  }
+
+  ipcRenderer.on("app:loadProgress", (_e, { step, total, label }) => {
+    const pct = Math.round((step / total) * 100);
+    fillEl.style.width = `${pct}%`;
+    pctEl.textContent = `${pct}%`;
+    labelEl.textContent = label;
+    if (step >= total) dismiss();
+  });
+
+  // Only a safety net — see the comment above createSplash.
+  const fallback = setTimeout(dismiss, 12000);
+}
+
 function onPanelReady() {
+  createSplash();
   buildBar();
   watchFinishedActions();
 }

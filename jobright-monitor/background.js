@@ -2,6 +2,11 @@
 // and persists everything the panel streams so the panel can be reopened
 // without losing the list.
 
+// Wires this installed copy up to the Bid Bot desktop app over a WebSocket
+// (see bridge.js) — must come before chrome.runtime.onMessage.addListener and
+// broadcast() below are ever used, since it wraps both.
+import { sendAppRequest } from "./bridge.js";
+
 const ORIGINS = ["https://jobright.ai", "https://www.jobright.ai"];
 const TARGET = `${ORIGINS[0]}/jobs/recommend`;
 const RECOMMEND_PATTERNS = ORIGINS.map((o) => `${o}/jobs/recommend*`);
@@ -72,6 +77,17 @@ const SOURCES = {
     // Each job is read on the search page, by clicking its card; no tab is
     // ever opened for one — see readInPane.
     readsInPane: true
+  },
+  // GrabJobs' Romania board. Read like Dice: a search page in a tab, the
+  // pager's Next once a page is done, each job's description read on its own
+  // page, in a tab of its own — see grabJobsSearchUrl.
+  grabjobs: {
+    name: "GrabJobs",
+    searched: true,
+    patterns: ["https://grabjobs.co/romania/jobs*"],
+    script: "content-grabjobs.js",
+    searchUrl: (search) => grabJobsSearchUrl(search),
+    nextPage: true
   }
 };
 
@@ -1208,6 +1224,22 @@ function glassdoorSearchUrl(search) {
   return url.href;
 }
 
+// GrabJobs' own search address, as its search box and Remote filter write it:
+//   /romania/jobs?q=data+engineer&a=Bucuresti&tag=remote_job--
+// q and a are the board's own two search boxes, "What" and "Where" — a plain
+// city name, no geocoding needed (confirmed against the live site). GrabJobs
+// has no country picker in the panel: every search stays on its Romania
+// board, the one this was built for. Its Job Type and Posted filters are
+// applied client-side, with no matching URL params, so they are not sent —
+// the panel's Job Type and Posted pickers have no effect on this board.
+function grabJobsSearchUrl(search) {
+  const url = new URL("https://grabjobs.co/romania/jobs");
+  url.searchParams.set("q", search.role);
+  if (search.location) url.searchParams.set("a", search.location);
+  if (search.remote) url.searchParams.set("tag", "remote_job--");
+  return url.href;
+}
+
 // Himalayas' search, as its API documents it. Every job there is remote, so
 // Remote says nothing, and it searches by country rather than by place. It
 // has no Posted filter: readApiPage goes by each job's own date.
@@ -1512,7 +1544,7 @@ async function drain() {
             (p) => (!job.profileIds || job.profileIds.includes(p.id)) && !done.has(p.id)
           );
           for (const profile of todo) {
-            const result = await buildFor(job, detail, selection.settings, profile, signal);
+            const result = await buildFor(job, detail, profile, signal);
             if (result.stopped) {
               detail.stopped = true;
               break;
@@ -1572,9 +1604,9 @@ async function drain() {
 // rather than stored half-done, which also means /get-item still reports it
 // missing on that tab, so the next run picks it up and tries again.
 // `{ stopped: true }` when Stop cut it short, with nothing counted.
-async function buildFor(job, detail, settings, profile, signal) {
+async function buildFor(job, detail, profile, signal) {
   const onStage = (stage) => setStage(job, stage, profile.name);
-  const resume = await generateResume(writerFor(settings, profile), detail, signal, onStage);
+  const resume = await generateResume(profile, detail, signal, onStage);
   if (resume.stopped) return { stopped: true };
 
   const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
@@ -1702,15 +1734,6 @@ async function updateProfile(id, patch) {
   }
 }
 
-// Matched the way the dashboard matches tabs to each other: ignoring case and
-// surrounding spaces.
-function matchingProfiles(profiles, settings) {
-  const country = matchKey(settings.country);
-  const role = matchKey(settings.role);
-  if (!country || !role) return [];
-  return profiles.filter((p) => matchKey(p.sheet?.country) === country && matchKey(p.sheet?.role) === role);
-}
-
 // The bid profile linked to the browser profile being worked in, if any. The
 // desktop app keeps it in storage as the browser profile changes (Browser
 // Profile button); the extension never sets it. { id } alone is a link whose
@@ -1732,37 +1755,12 @@ async function selectedProfiles() {
   if (!list.ok) return { ok: false, error: `could not load the profiles — ${list.error}` };
   const linked = await linkedProfile(list.profiles);
   if (linked) return linked.profile ? { ok: true, settings, profiles: [linked.profile] } : { ok: false, error: LINK_GONE };
-  const profiles = matchingProfiles(list.profiles, settings);
-  if (!profiles.length) {
-    return {
-      ok: false,
-      error:
-        !settings.country || !settings.role
-          ? "no country and role picked — choose them in User Settings"
-          : `no profile on the dashboard has Country "${settings.country}" and Role "${settings.role}"`
-    };
-  }
-  return { ok: true, settings, profiles };
-}
-
-// What one profile's resume is written with: the key and model from ChatGPT
-// setting, everything else the profile's own. A blank prompt or style is the
-// built-in default, the way a fresh profile starts.
-function writerFor(settings, profile) {
-  const own = profile.resume || {};
-  return {
-    name: profile.name,
-    profileId: profile.id,
-    apiKey: settings.apiKey,
-    model: settings.model,
-    aiMethod: settings.aiMethod === "auto" ? "auto" : "api",
-    chatgptSession: settings.chatgptSession === "work" ? "work" : "chat",
-    chatgptModel: settings.chatgptModel,
-    prompt: String(own.prompt || "").trim() ? own.prompt : DEFAULT_PROMPT,
-    masterResume: own.masterResume || "",
-    masterResumeMode: own.masterResumeMode === "none" ? "none" : "use",
-    resumeStyle: own.style || DEFAULT_RESUME_STYLE
-  };
+  // Not linked at all — this used to fall back to whatever Country/Role was
+  // set in the (profile-agnostic) User Settings tab and run with whatever
+  // dashboard profile(s) happened to match, which meant a browser profile
+  // explicitly left "— Not linked —" in Browser Profile would still build
+  // and send bids, just against the wrong profile(s). Fail clearly instead.
+  return { ok: false, error: "no bid profile linked to this browser profile — link one under Browser Profile" };
 }
 
 // The prompt, master resume and resume style used to be one set for the
@@ -3006,7 +3004,7 @@ function CHATGPT_POLL_FN() {
 // CHATGPT_BATCH_SIZE asks before starting a fresh one (nextChatGptBatchTab);
 // `batch: false` (Test connection) always starts its own fresh one and
 // never touches that count, since a one-off check is not one of the 10.
-async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false } = {}) {
+async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false, signal } = {}) {
   let tab;
   let freshSession;
   try {
@@ -3053,7 +3051,9 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
   // cap only (in case the tab itself has hung), not the normal way this ends.
   const start = Date.now();
   while (Date.now() - start < timeoutMs) {
+    if (signal?.aborted) return { ok: false, stopped: true };
     await sleep(2000);
+    if (signal?.aborted) return { ok: false, stopped: true };
     let pollResults;
     try {
       pollResults = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: CHATGPT_POLL_FN });
@@ -3076,33 +3076,31 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
 // no CORS to satisfy.
 // ---------------------------------------------------------------------------
 
-const OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions";
-// Generation is much slower than a localhost round trip, so it gets its own
-// budget rather than the 10s the collector calls use.
-const GENERATE_TIMEOUT_MS = 120000;
-// Auto's own budget is far larger: it is a sanity cap on a hung tab, not the
-// normal way a wait ends (see the loop in CHATGPT_AUTOMATION_FN) — ChatGPT
-// generating for longer than GENERATE_TIMEOUT_MS is routine, not a failure.
-const CHATGPT_GENERATE_TIMEOUT_MS = 10 * 60 * 1000;
+// The ChatGPT side of generateResume — talking to OpenAI (or the user's own
+// ChatGPT tab) and sending the finished resume to the collector both happen
+// here, in the extension, which already has the description text and the
+// browser. Only *which* bid profile/prompt/style/key applies is still the
+// app's call (RESOLVE_WRITER, below) — see bid-profiles.js on the app side.
+const OPENAI_CHAT_ENDPOINT = "https://api.openai.com/v1/chat/completions";
+// Long enough to just not be a real limit — the point is to actually wait
+// for the answer, not cut it off at some fixed duration and call it done. A
+// reasoning model can legitimately take several minutes on a full resume;
+// this is only here so a connection that's genuinely gone (not just slow)
+// eventually gives up instead of hanging forever.
+const CHAT_GENERATE_TIMEOUT_MS = 10 * 60 * 1000;
 
-// What generateResume and testConnection both need: a system/user pair of
-// messages out, and the answer's text back — by the API with a key, or by
-// driving ChatGPT itself in a tab with "auto" (see "ChatGPT, driven as a
-// tab" above OPENAI_ENDPOINT below). Same shape back either way, so the rest
-// of generateResume does not need to know which one ran.
 async function completeChat(writer, messages, signal) {
   if (writer.aiMethod === "auto") {
     const prompt = messages.map((m) => m.content).join("\n\n");
-    console.log(`[jobright] → ChatGPT (auto) request · ${writer.chatgptSession}/${writer.chatgptModel || "(default model)"} · ${writer.name}`);
-    console.log("[jobright]   prompt:\n" + prompt);
     const result = await askChatGptTab(prompt, {
       sessionMode: writer.chatgptSession,
       modelLabel: writer.chatgptModel,
-      timeoutMs: CHATGPT_GENERATE_TIMEOUT_MS,
-      batch: true
-    });
-    if (!result.ok) return { ok: false, error: result.error };
-    console.log("[jobright] ← ChatGPT (auto) answer:\n" + (result.text || "(empty)"));
+      timeoutMs: CHAT_GENERATE_TIMEOUT_MS,
+      batch: true,
+      signal
+    }).catch((err) => (signal?.aborted ? { stopped: true } : { ok: false, error: err?.message || String(err) }));
+    if (result?.stopped) return { ok: false, stopped: true };
+    if (!result?.ok) return { ok: false, error: result?.error || "the ChatGPT tab gave no answer" };
     return { ok: true, text: result.text, model: writer.chatgptModel || "chatgpt" };
   }
 
@@ -3110,73 +3108,76 @@ async function completeChat(writer, messages, signal) {
     return { ok: false, error: "no API key set — add it under ChatGPT Settings (the GPT button)" };
   }
 
-  const timeout = AbortSignal.timeout(GENERATE_TIMEOUT_MS);
+  const timeout = AbortSignal.timeout(CHAT_GENERATE_TIMEOUT_MS);
   const abort = signal ? AbortSignal.any([timeout, signal]) : timeout;
-
-  // Every outgoing request, logged in full, every time.
-  //
-  // This lands in the *service worker's* console, not the page's and not the
-  // panel's: chrome://extensions → Jobright Live Feed → "Inspect views:
-  // service worker".
-  //
-  // The API key is deliberately absent. It travels as an Authorization header
-  // rather than in the body, and a console log is the easiest thing in the
-  // world to screenshot into a bug report.
-  // The model goes in the header line as text, not only inside the object —
-  // it should be readable without expanding anything, and it survives a copy
-  // out of the console.
-  console.log(`[jobright] → OpenAI request · ${writer.model} · ${writer.name}`, { model: writer.model, profile: writer.name, messages });
-  for (const m of messages) console.log(`[jobright]   ${m.role} message:\n` + m.content);
-
   try {
-    const res = await fetch(OPENAI_ENDPOINT, {
+    const res = await fetch(OPENAI_CHAT_ENDPOINT, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${writer.apiKey}`
-      },
-      body: JSON.stringify({
-        model: writer.model,
-        // No response_format here: JSON mode would force a bare JSON object,
-        // and the answer wanted is JavaScript source carrying two declarations.
-        messages
-      }),
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${writer.apiKey}` },
+      body: JSON.stringify({ model: writer.model, messages }),
       signal: abort
     });
-
     let data = null;
     try {
       data = await res.json();
     } catch {
       data = null;
     }
-
     if (!res.ok) {
-      // OpenAI puts the useful part in error.message; the status alone is
-      // rarely enough to tell a bad key from a bad model name.
-      const detailMsg = data?.error?.message || res.statusText;
-      return { ok: false, error: `HTTP ${res.status} — ${detailMsg}` };
+      return { ok: false, error: `HTTP ${res.status} — ${data?.error?.message || res.statusText}` };
     }
-
     const text = data?.choices?.[0]?.message?.content?.trim();
-
-    // The reply, verbatim. Not asked for, but the request on its own only
-    // tells you half of why a job failed to parse — remove this line if the
-    // console gets too noisy.
-    console.log("[jobright] ← OpenAI answer:\n" + (text || "(empty)"));
-
     if (!text) return { ok: false, error: "the model returned an empty answer" };
     return { ok: true, text, model: data?.model || writer.model };
   } catch (err) {
-    if (signal?.aborted) return { ok: false, stopped: true, error: STOPPED };
+    if (signal?.aborted) return { ok: false, stopped: true };
     return {
       ok: false,
       error:
         err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? `no answer in ${GENERATE_TIMEOUT_MS / 1000}s`
-          : isNetworkError(err)
-            ? `could not reach OpenAI (${err.message}) — check the internet connection, VPN, proxy or firewall`
-            : `${err?.message || err}`
+          ? `no answer in ${CHAT_GENERATE_TIMEOUT_MS / 1000}s`
+          : `${err?.message || err}`
+    };
+  }
+}
+
+// Test Connection's own fixed round trip, same two methods as completeChat.
+const TEST_MESSAGE = "Hello, GPT. can you receive this message? if you received data, reply OK or not reply NOT";
+// Not a fixed "give up after N seconds" — a reasoning model can genuinely
+// take minutes to answer even this one short test message, so this waits for
+// the real answer instead of cutting it off early; it only exists so a
+// connection that's genuinely gone eventually gives up.
+const CHAT_TEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+async function testConnection(apiKey, model) {
+  apiKey = String(apiKey || "").trim();
+  model = String(model || "").trim();
+  if (!apiKey) return { ok: false, error: "no API key given" };
+  if (!model) return { ok: false, error: "no model given" };
+  try {
+    const res = await fetch(OPENAI_CHAT_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: TEST_MESSAGE }] }),
+      signal: AbortSignal.timeout(CHAT_TEST_TIMEOUT_MS)
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status} — ${data?.error?.message || res.statusText}` };
+    const reply = data?.choices?.[0]?.message?.content?.trim();
+    if (!reply) return { ok: false, error: "the model returned an empty answer" };
+    return { ok: true, reply, model: data?.model || model };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err?.name === "TimeoutError" || err?.name === "AbortError"
+          ? `no response in ${CHAT_TEST_TIMEOUT_MS / 1000}s`
+          : `${err?.message || err}`
     };
   }
 }
@@ -3184,10 +3185,7 @@ async function completeChat(writer, messages, signal) {
 // `onStage` hears "waiting" as the request goes out and "building" once the
 // answer is back and being laid into the template — the two halves of the
 // wait the panel shows against the job.
-async function generateResume(writer, detail, signal, onStage = () => {}) {
-  if (writer.aiMethod !== "auto" && !writer.apiKey) {
-    return { ok: false, skipped: true, error: "no API key set — add it under ChatGPT Settings (the GPT button)" };
-  }
+async function generateResume(profile, detail, signal, onStage = () => {}) {
   // The model is given the readable text, not the markup: the HTML is chrome
   // it would have to pay tokens to ignore. The markup still goes to job_des.
   const description = detail.descriptionText;
@@ -3195,30 +3193,18 @@ async function generateResume(writer, detail, signal, onStage = () => {}) {
     return { ok: false, skipped: true, error: "no description was read from the page" };
   }
 
-  let template;
-  const styleWarnings = [];
-  try {
-    template = await loadTemplate(writer.resumeStyle, writer.profileId, (msg) => styleWarnings.push(msg));
-  } catch (err) {
-    return { ok: false, error: err?.message || String(err) };
-  }
+  // Which bid profile, what prompt, master resume and style apply is still
+  // the app's call — it owns the collector and the ChatGPT settings.
+  const writerReply = await sendAppRequest({ type: "RESOLVE_WRITER", profileId: profile.id }, { signal });
+  if (writerReply.stopped) return { stopped: true };
+  if (!writerReply.ok) return writerReply;
+  const writer = writerReply.writer;
 
-  // The prompt goes out exactly as it was typed — nothing is appended to it.
-  // The user message carries the two inputs, each under its own heading so the
-  // model cannot mistake the candidate's resume for part of the job posting.
-  // With the profile's master resume switched off, or none set, the job
-  // description goes out on its own.
   const useMaster = writer.masterResumeMode !== "none";
   const masterResume = useMaster ? (writer.masterResume || "").trim() : "";
   const userContent = masterResume
     ? `=== JOB DESCRIPTION ===\n${description}\n\n=== MASTER RESUME ===\n${masterResume}`
     : description;
-  if (!useMaster) {
-    console.log(`[jobright] ${writer.name}: master resume switched off — sending the job description only`);
-  } else if (!masterResume) {
-    console.warn(`[jobright] ${writer.name}: no master resume set in User Settings — sending the job description only`);
-  }
-
   const messages = [
     { role: "system", content: writer.prompt },
     { role: "user", content: userContent }
@@ -3226,10 +3212,19 @@ async function generateResume(writer, detail, signal, onStage = () => {}) {
 
   onStage("waiting");
   const reply = await completeChat(writer, messages, signal);
+  if (reply.stopped) return { stopped: true };
   if (!reply.ok) return reply;
   const text = reply.text;
 
   onStage("building");
+  let template;
+  const styleWarnings = [];
+  try {
+    template = await loadTemplate(writer.resumeStyle, profile.id, (msg) => styleWarnings.push(msg));
+  } catch (err) {
+    return { ok: false, error: err?.message || String(err) };
+  }
+
   let parsed;
   try {
     parsed = parseModelAnswer(text);
@@ -3254,90 +3249,6 @@ async function generateResume(writer, detail, signal, onStage = () => {}) {
   };
 }
 
-// fetch() rejects with a bare TypeError when no response arrives at all —
-// "Failed to fetch" in Chrome — which on its own does not say which request.
-const isNetworkError = (err) =>
-  err?.name === "TypeError" && /failed to fetch|networkerror|load failed/i.test(err.message);
-
-// ---------------------------------------------------------------------------
-// Test connection
-//
-// A fixed, minimal round trip to OpenAI — one user message, no prompt and no
-// master resume involved — so a key and model can be checked from the panel
-// directly, before Save and before a real job is ever spent on finding out
-// the key is wrong. Takes apiKey/model as given rather than reading the saved
-// profile, because the point is to test what is currently typed.
-// ---------------------------------------------------------------------------
-
-const TEST_MESSAGE =
-  "Hello, GPT. can you receive this message? if you received data, reply OK or not reply NOT";
-const TEST_TIMEOUT_MS = 20000;
-
-async function testConnection(apiKey, model) {
-  apiKey = String(apiKey || "").trim();
-  model = String(model || "").trim();
-  if (!apiKey) return { ok: false, error: "no API key given" };
-  if (!model) return { ok: false, error: "no model given" };
-
-  console.log(`[jobright] → OpenAI test · ${model}`, { model, message: TEST_MESSAGE });
-
-  try {
-    const res = await fetch(OPENAI_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: TEST_MESSAGE }]
-      }),
-      signal: AbortSignal.timeout(TEST_TIMEOUT_MS)
-    });
-
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null; // not JSON; the status still tells us what happened
-    }
-
-    if (!res.ok) {
-      const detailMsg = data?.error?.message || res.statusText;
-      return { ok: false, error: `HTTP ${res.status} — ${detailMsg}` };
-    }
-
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    console.log("[jobright] ← OpenAI test reply:\n" + (reply || "(empty)"));
-    if (!reply) return { ok: false, error: "the model returned an empty answer" };
-
-    return { ok: true, reply, model: data?.model || model };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? `no response in ${TEST_TIMEOUT_MS / 1000}s`
-          : `${err?.message || err}`
-    };
-  }
-}
-
-// Auto's Test connection: the same fixed message, but asked of ChatGPT in a
-// tab rather than the API — see askChatGptTab, under "ChatGPT, driven as a
-// tab" below.
-async function testAutoConnection(chatgptModel, chatgptSession) {
-  chatgptModel = String(chatgptModel || "").trim();
-  chatgptSession = chatgptSession === "work" ? "work" : "chat";
-  if (!chatgptModel) return { ok: false, error: "no model given" };
-
-  console.log(`[jobright] → ChatGPT (auto) test · ${chatgptSession}/${chatgptModel}`, { message: TEST_MESSAGE });
-  const result = await askChatGptTab(TEST_MESSAGE, { sessionMode: chatgptSession, modelLabel: chatgptModel, timeoutMs: TEST_TIMEOUT_MS });
-  if (!result.ok) return { ok: false, error: result.error };
-  console.log("[jobright] ← ChatGPT (auto) test reply:\n" + (result.text || "(empty)"));
-  return { ok: true, reply: result.text, model: chatgptModel };
-}
-
 // ---------------------------------------------------------------------------
 // The models the API key can use
 //
@@ -3351,6 +3262,8 @@ async function testAutoConnection(chatgptModel, chatgptSession) {
 // ---------------------------------------------------------------------------
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
+// How long to wait for api.openai.com before giving up.
+const TEST_TIMEOUT_MS = 20000;
 
 // Text models, by family: gpt-…, chatgpt-…, and the o-series (o3, o4-mini).
 const WRITES_TEXT = /^(gpt-|chatgpt-|o\d)/i;
@@ -3479,11 +3392,106 @@ const manualDescriptionHtml = (text) =>
     .map((block) => `<p>${escapeHtml(block).replace(/\n/g, "<br>")}</p>`)
     .join("\n");
 
+// ---------------------------------------------------------------------------
+// Catch Job — reading the LinkedIn job the user is looking at, for a profile
+// reached through the connector extension. The same idea as
+// desktop-app/src/mcp-browser.js's catchJob() (a CDP connection's own
+// version, used for a profile connected the older way), kept in step by
+// hand: an extension and the Node app can't share a file across that
+// boundary, so the reading function itself is duplicated here, verbatim.
+// ---------------------------------------------------------------------------
+
+function isLinkedInJobUrl(url) {
+  try {
+    const { hostname, pathname } = new URL(url);
+    return /(^|\.)linkedin\.com$/.test(hostname) && pathname.startsWith("/jobs");
+  } catch {
+    return false;
+  }
+}
+
+// Runs inside the tab, via chrome.scripting.executeScript — so it can use
+// nothing from this file. The description is all in the page even while
+// "… more" shows only its start.
+function readLinkedInJob() {
+  const text = (el) => (el?.innerText || "").trim();
+  const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "About the job");
+
+  let box = document.querySelector("#job-details");
+  for (let el = heading; el && !box; el = el.parentElement) {
+    box = el.querySelector('[data-testid="expandable-text-box"]');
+  }
+  let description = text(box);
+  for (let el = heading; el && !description; el = el.parentElement) {
+    if (text(el).length > text(heading).length) description = text(el).slice(text(heading).length).trim();
+  }
+
+  // "AI Data Engineer III | Rimini Street | LinkedIn"; unread messages put
+  // "(3) " in front.
+  const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
+  if (parts.at(-1) === "LinkedIn") parts.pop();
+  const company = parts.length > 1 ? parts.pop() : "";
+
+  const id = new URLSearchParams(location.search).get("currentJobId") || /\/jobs\/view\/(\d+)/.exec(location.pathname)?.[1];
+  return {
+    visible: document.visibilityState === "visible",
+    company,
+    title: parts.join(" | ").trim(),
+    url: id ? `https://www.linkedin.com/jobs/view/${id}/` : "",
+    // The "… more" button sits inside the text box.
+    description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
+  };
+}
+
+// The job in the LinkedIn tab being looked at. Only LinkedIn job tabs are
+// read, and a tab that is minimised or covered counts as long as it is the
+// only one.
+async function catchJobFromTabs() {
+  const tabs = (await chrome.tabs.query({})).filter((t) => isLinkedInJobUrl(t.url || ""));
+  if (!tabs.length) throw new Error("No LinkedIn job is open in this profile — open the job and try again.");
+  const read = [];
+  for (const tab of tabs) {
+    try {
+      const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readLinkedInJob });
+      if (result?.result) read.push(result.result);
+    } catch {
+      /* this tab couldn't be read (closed mid-check, a chrome:// tab, …) — keep checking the others */
+    }
+  }
+  const job = read.find((r) => r.visible) || (read.length === 1 ? read[0] : null);
+  if (!job) throw new Error("Several LinkedIn job tabs are open — bring the one you want to the front and try again.");
+  if (!job.company || !job.title || !job.description) {
+    throw new Error("That LinkedIn tab shows no job yet — open the job, so its description shows, and try again.");
+  }
+  const { visible, ...found } = job;
+  return found;
+}
+
 // One at a time: a second Generate while the first is still with the model
 // would spend the key twice on work the panel has nowhere to show.
 let manualBusy = false;
 
-async function generateManual(input) {
+// generateManual can run long enough (a real ChatGPT call, per profile) that
+// the service worker idling out and restarting mid-way is a real possibility,
+// not an edge case — and when that happens, the side panel's open connection
+// to the OLD worker instance can go stale (a known MV3 quirk), so the direct
+// reply this function returns never actually reaches it, even though the
+// work itself completed and saved fine. Rather than only returning the
+// result (which depends on that one connection surviving the whole call),
+// every exit path ALSO broadcasts it — the same chrome.runtime.sendMessage
+// channel MANUAL_STATUS already uses, which the panel listens on
+// continuously rather than through a single request/response round trip, so
+// it still gets through even if the original port that started this request
+// is long gone. requestId lets the panel match the broadcast (or a slow
+// direct reply arriving after it already acted on the broadcast) to the
+// right attempt, and ignore a stale one from an earlier click.
+function announceManualResult(requestId, payload) {
+  const tagged = { ...payload, requestId };
+  broadcast({ type: "MANUAL_RESULT", requestId, payload: tagged });
+  return tagged;
+}
+
+async function generateManual(input, requestId) {
   const company = String(input?.company || "").trim();
   const title = String(input?.title || "").trim();
   const url = String(input?.url || "").trim();
@@ -3499,7 +3507,7 @@ async function generateManual(input) {
   try {
     await migrateLegacySettings();
     const selection = await selectedProfiles();
-    if (!selection.ok) return { ok: false, error: selection.error };
+    if (!selection.ok) return announceManualResult(requestId, { ok: false, error: selection.error });
 
     // Asked before the model is, so a posting a profile's tab already holds
     // costs that profile no API call. A check that fails fails open, as on
@@ -3507,7 +3515,7 @@ async function generateManual(input) {
     const job = { href: url, company, title };
     const check = await checkExisting(job, undefined, selection.profiles);
     if (!check.pending.length) {
-      return { ok: true, duplicate: true, existingOn: check.existing, results: [] };
+      return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
     }
 
     const detail = {
@@ -3527,7 +3535,7 @@ async function generateManual(input) {
     for (const profile of check.pending) {
       const tell = (stage) => broadcast({ type: "MANUAL_STATUS", stage, profile: profile.name });
       tell("generating");
-      const resume = await generateResume(writerFor(selection.settings, profile), detail, undefined, tell);
+      const resume = await generateResume(profile, detail, undefined, tell);
       const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
       if (resume.ok) {
         tell("saving");
@@ -3536,7 +3544,13 @@ async function generateManual(input) {
       results.push(result);
     }
 
-    return { ok: true, duplicate: false, results, existingOn: check.existing, checkError: check.error };
+    return announceManualResult(requestId, {
+      ok: true,
+      duplicate: false,
+      results,
+      existingOn: check.existing,
+      checkError: check.error
+    });
   } finally {
     manualBusy = false;
     releaseAwake();
@@ -4272,65 +4286,16 @@ async function preflight(options = {}) {
     return { ready: !checks.some((c) => c.state === "fail"), checks };
   }
 
-  await migrateLegacySettings();
-  const settings = await getSettings();
-
-  // The collector, and the profiles it holds.
-  const list = await listProfiles();
-  if (!list.ok) {
-    add("collector", "Collector (localhost:4500)", "fail", `not reachable — ${list.error}`);
+  // Collector reachability, which bid profile is linked, and ChatGPT
+  // readiness are the app's own decisions now (see bid-profiles.js) — it
+  // already knows the browser-profile → bid-profile link and the ChatGPT
+  // settings, so there is nothing left for this extension to look up or
+  // match on its own behalf. This only asks and shows what comes back.
+  const appChecks = await sendAppRequest({ type: "PREFLIGHT_CHECKLIST" });
+  if (Array.isArray(appChecks)) {
+    for (const c of appChecks) add(c.id, c.label, c.state, c.detail);
   } else {
-    add("collector", "Collector (localhost:4500)", "ok", `${list.profiles.length} dashboard profile${list.profiles.length === 1 ? "" : "s"}`);
-  }
-
-  let profiles = [];
-  const linked = list.ok ? await linkedProfile(list.profiles) : null;
-  if (linked?.profile) {
-    profiles = [linked.profile];
-    add("profiles", "Profiles", "ok", `linked to this browser profile: ${linked.profile.name}`);
-  } else if (linked) {
-    add("profiles", "Profiles", "fail", LINK_GONE);
-  } else if (!settings.country || !settings.role) {
-    add("profiles", "Profiles", "fail", "no Country and Role picked — choose them in User Settings");
-  } else if (list.ok) {
-    profiles = matchingProfiles(list.profiles, settings);
-    add(
-      "profiles",
-      "Profiles",
-      profiles.length ? "ok" : "fail",
-      profiles.length
-        ? `${settings.country} / ${settings.role}: ${profiles.map((p) => p.name).join(", ")}`
-        : `no dashboard profile has Country “${settings.country}” and Role “${settings.role}”`
-    );
-  } else {
-    add("profiles", "Profiles", "warn", `${settings.country} / ${settings.role} — not checked, the collector did not answer`);
-  }
-
-  // ChatGPT.
-  add(
-    "chatgpt",
-    "ChatGPT",
-    settings.apiKey ? "ok" : "fail",
-    settings.apiKey ? `API key set · ${settings.model}` : "no API key — add it under ChatGPT Settings (the GPT button); without it no resume is written"
-  );
-
-  // Each profile's resume: its style loads, and it has a master resume to work from.
-  for (const profile of profiles) {
-    const writer = writerFor(settings, profile);
-    try {
-      let styleFallback = null;
-      await loadTemplate(writer.resumeStyle, profile.id, (msg) => (styleFallback = msg));
-      const noMaster = writer.masterResumeMode !== "none" && !String(writer.masterResume || "").trim();
-      const problems = [styleFallback, noMaster ? "no master resume set — the job description goes out on its own" : null].filter(Boolean);
-      add(
-        `resume:${profile.id}`,
-        `Resume · ${profile.name}`,
-        problems.length ? "warn" : "ok",
-        problems.length ? `style ${writer.resumeStyle} · ${problems.join(" · ")}` : `style ${writer.resumeStyle}`
-      );
-    } catch (err) {
-      add(`resume:${profile.id}`, `Resume · ${profile.name}`, "fail", err?.message || String(err));
-    }
+    add("app", "Bid Bot app", "fail", appChecks?.error || "could not reach the app");
   }
 
   return { ready: !checks.some((c) => c.state === "fail"), checks };
@@ -4499,9 +4464,18 @@ async function handle(msg) {
     case "REMOVE_STYLE":
       return { ok: true, ...(await removeCustomStyle(msg.profileId, msg.name)) };
 
+    // Talks to OpenAI (or the user's own ChatGPT tab) directly — the
+    // extension's own leg now, same as the real generate/save path.
     case "TEST_CONNECTION":
       return msg.method === "auto"
-        ? await testAutoConnection(msg.chatgptModel, msg.chatgptSession)
+        ? await askChatGptTab(TEST_MESSAGE, {
+            sessionMode: msg.chatgptSession,
+            modelLabel: msg.chatgptModel,
+            timeoutMs: CHAT_TEST_TIMEOUT_MS,
+            batch: true
+          }).then((r) =>
+            r.ok ? { ok: true, reply: r.text, model: msg.chatgptModel || "chatgpt" } : { ok: false, error: r.error || "no answer from the ChatGPT tab" }
+          )
         : await testConnection(msg.apiKey, msg.model);
 
     // The models the given key can use, asked of OpenAI and kept.
@@ -4564,7 +4538,19 @@ async function handle(msg) {
     // and answers with both outcomes; it never throws, so the panel always has
     // something to report against the job.
     case "GENERATE_MANUAL":
-      return generateManual(msg.job);
+      return generateManual(msg.job, msg.requestId);
+
+    // Manual's Catch Job, for a profile reached through the connector
+    // extension — the same read desktop-app/src/mcp-browser.js's catchJob()
+    // does for a CDP connection, just driven over chrome.tabs/chrome.scripting
+    // instead of chrome-devtools-mcp, since that's all a real installed
+    // extension has to read a tab with.
+    case "CATCH_JOB":
+      try {
+        return { ok: true, job: await catchJobFromTabs() };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
 
     case "GET_LINKED_PROFILE": {
       const { linkedBidProfile: id = null } = await chrome.storage.local.get("linkedBidProfile");
@@ -4637,6 +4623,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   // Auto Fill's messages to the sample form page; the page answers them.
   if (msg?.type === "AUTOFILL_RUN" || msg?.type === "AUTOFILL_CATCH") return false;
+  // bridge.js's own listener (registered before this one, see the import at
+  // the top of this file) answers these — leave them alone, or handle()'s
+  // synchronous "unknown message type" reply below could win the race and
+  // the Connector section in sidepanel.js sees a false "couldn't save" or
+  // a wrong/stale status.
+  if (msg?.type === "BRIDGE_SET_IDENTITY" || msg?.type === "BRIDGE_GET_STATUS") return false;
 
   (async () => {
     let reply;

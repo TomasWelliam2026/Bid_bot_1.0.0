@@ -89,6 +89,39 @@ With a profile picked, Bid Bot works in that profile only:
   extension's manifest) are ever asked for that one key; your other tabs —
   in that profile or any other — are never read, listed or touched.
 
+## Multiple profiles at once
+
+The app can run several profiles simultaneously, each with its own run of
+`background.js`, its own `chrome` object and its own `chrome-devtools-mcp`
+subprocess — one profile's crash, disconnect, or run never touches another's
+(`src/engine.js` runs each profile's copy of `background.js` in its own Node
+`vm` context instead of sharing one `globalThis.chrome`).
+
+The bar still shows and drives one profile at a time — the one picked there
+is what Connect/Disconnect, the status line, and the panel's Auto/Manual/
+Recruiter Bid tabs act on, exactly as before. A second, third, … profile is
+connected independently of it from the **Run several profiles at once**
+button (next to Pin): a list of every profile open in a running browser,
+each with its own Connect/Disconnect toggle, a status dot, and a short log
+line of what its own run is doing — all through the same `connect-profile`
+and `disconnect-profile` IPC (and `list-profiles`) a future UI could also
+use. `settings.activeProfiles` remembers which profiles should come back
+connected across a restart. That log line is a light gloss of a handful of
+status messages, not a full second copy of the Auto/Manual/Recruiter Bid
+panel for that profile — driving a second profile's actual run still goes
+through whichever one is picked in the bar.
+
+**Nothing connects itself.** Opening the app, a profile opening, linking a
+profile to a bid profile in Browser Profile (the 🔗 panel), or a profile
+pairing with the connector extension — none of these connect a browser on
+their own. Every connection, CDP or extension, starts from a direct action:
+a bar pick, Start, or Select in **Run several profiles at once**.
+
+**Resource cost**: every connected profile spawns its own
+`chrome-devtools-mcp` subprocess (and, for a launched browser, its own
+Chrome process) — the cost scales linearly with how many profiles are
+connected at once, so connect only as many as you actually plan to run.
+
 **Start a new browser** — a Chrome installed on this PC (Stable, Beta, Dev,
 Canary — per machine and per user), started by the app on a profile of its
 own, kept between runs in `%APPDATA%\bid-bot-desktop\chrome-profiles\`. Sign in

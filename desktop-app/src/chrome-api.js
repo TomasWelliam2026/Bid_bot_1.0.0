@@ -13,6 +13,22 @@ const path = require("node:path");
 
 const EXT_ORIGIN = "app://ext/";
 
+// background.js runs in its own vm context (see engine.js), so a plain
+// object or array it builds belongs to that context's own Array/Object —
+// structurally identical to this realm's, but not the same constructor,
+// which trips up strict identity checks (including assert.deepStrictEqual
+// in the tests) even though the values are equal. structuredClone rebuilds
+// it with this realm's own built-ins, exactly as Electron's IPC already
+// does when a value like this crosses to the renderer — so a real caller
+// never saw the distinction either way.
+function clone(value) {
+  try {
+    return structuredClone(value);
+  } catch {
+    return value;
+  }
+}
+
 function eventSource() {
   const listeners = new Set();
   return {
@@ -41,7 +57,7 @@ function dispatchMessage(listeners, message, sender) {
     const sendResponse = (value) => {
       if (answered) return;
       answered = true;
-      resolve(value);
+      resolve(clone(value));
     };
     for (const fn of [...listeners]) {
       try {
@@ -58,11 +74,14 @@ function dispatchMessage(listeners, message, sender) {
 // burst of set() calls is one write.
 function fileStorage(file) {
   let data = {};
-  try {
-    data = JSON.parse(fs.readFileSync(file, "utf8"));
-  } catch {
-    data = {};
-  }
+  const load = () => {
+    try {
+      data = JSON.parse(fs.readFileSync(file, "utf8"));
+    } catch {
+      data = {};
+    }
+  };
+  load();
   let timer = null;
   const flush = () => {
     timer = null;
@@ -104,6 +123,22 @@ function fileStorage(file) {
         clearTimeout(timer);
         flush();
       }
+    },
+    // Points this storage at a different file on disk — used when an
+    // already-running engine is retargeted to a different profile of the
+    // same browser (main.js's app:chooseProfile retargets the connection
+    // in place rather than reconnecting, to avoid asking Chrome's "Allow
+    // remote debugging?" again) — any pending write under the old profile
+    // is flushed first, then the new profile's own saved settings (or
+    // none, for one never connected before) replace what background.js
+    // sees in chrome.storage.local.
+    rebind: (newFile) => {
+      if (timer) {
+        clearTimeout(timer);
+        flush();
+      }
+      file = newFile;
+      load();
     }
   };
 }
@@ -147,9 +182,11 @@ function createChromeApi({ browser, extensionDir, storageFile, toPanel, onBadge 
         removeListener: (fn) => backgroundListeners.delete(fn),
         hasListener: (fn) => backgroundListeners.has(fn)
       },
-      // From the background the only other context is the panel.
+      // From the background the only other context is the panel. The
+      // message is background.js's own, built in its vm context (see
+      // engine.js) — cloned for the same reason sendResponse is, above.
       sendMessage: async (message) => {
-        const delivered = await toPanel(message, { id: "bidbot-desktop" });
+        const delivered = await toPanel(clone(message), { id: "bidbot-desktop" });
         if (delivered === false) throw new Error("Could not establish connection. Receiving end does not exist.");
         return undefined;
       },

@@ -548,7 +548,10 @@ header {
 
 /* The notes and the answer box under the manual form, which are the same
    elements the feed puts on a row. */
-#catchJob { display: block; width: 100%; height: var(--control); margin-bottom: var(--gap); }
+/* Inside .controls.form-actions now, beside Generate (see sidepanel.html) —
+   shares the row with it, flex:1 1 auto like any other .controls button,
+   not its own full-width line any more. */
+#catchJob { height: var(--control); }
 #catchJob[hidden] { display: none; }
 #manualResult { margin-top: 10px; }
 #manualResult:empty { margin-top: 0; }
@@ -960,6 +963,7 @@ a.job-title:hover { color: var(--accent); text-decoration: underline; }
   background: var(--err-soft);
   border-color: transparent;
 }
+.job-note.warn::before { content: "!"; flex: none; font-weight: 700; }
 
 .warn { color: var(--err); }
 
@@ -1071,7 +1075,12 @@ a.job-title:hover { color: var(--accent); text-decoration: underline; }
 .search-panel .hint:first-child { margin-top: 0; }
 
 /* Country, Role and the reload icon, on one line. */
-.profile-pick { grid-template-columns: 1fr 1fr auto; align-items: end; }
+/* .field-row.profile-pick, not plain .profile-pick: same specificity as
+   .field-row (one class each), so which one wins would depend on source
+   order — the extra class here beats it outright, keeping Country, Role
+   and Reload on one row at any panel width, never wrapping the button to
+   its own line. */
+.field-row.profile-pick { grid-template-columns: 1fr 1fr auto; align-items: end; }
 .profile-pick .field-label { margin-top: 0; }
 .profile-pick .icon-btn { width: 34px; height: 34px; color: var(--brand); }
 /* User Settings holds far more than a screen's worth: it scrolls in place. */

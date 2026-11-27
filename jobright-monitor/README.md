@@ -89,8 +89,9 @@ for exactly this case.
 ## Dice
 
 The **job board** select under Auto/Manual picks where Auto fetches from:
-Jobright (everything above), Dice, Glassdoor, Indeed or ZipRecruiter. Monster
-is listed but has no fetcher yet, so Start stays off for it.
+Jobright (everything above), Dice, Glassdoor, GrabJobs, Indeed or
+ZipRecruiter. Monster is listed but has no fetcher yet, so Start stays off
+for it.
 
 With Dice, Start opens a fixed search (`DICE_SEARCH_URL` in `background.js`:
 full-time, remote, United States, "data engineer") and `content-dice.js` reads
@@ -306,6 +307,53 @@ by its title and wording and by Cloudflare's challenge elements
 (`#challenge-form`, `#challenge-stage`, the `challenges.cloudflare.com`
 frame). The pausing itself lives in `background.js` (`waitForHumanCheck`) and
 works for any board whose content script reports `blocked`.
+
+## GrabJobs
+
+GrabJobs is read like Dice: a search page in a tab, `content-grabjobs.js`
+reads it, and jobs are read on their own page, in a tab of its own. Picking
+GrabJobs shows the same search form as Indeed's, minus **Country** — every
+search stays on GrabJobs' Romania board, the one this was built against.
+**Role** is required; **Where** is a plain city name (no geocoding needed);
+**Remote only** adds GrabJobs' own remote filter. **Job type** and **Posted**
+are applied by GrabJobs client-side, with no URL param for either, so those
+two pickers have no effect on this board.
+
+```
+https://grabjobs.co/romania/jobs?q=data+engineer&a=Bucuresti&tag=remote_job--
+                                  role            where       remote only
+```
+
+`grabJobsSearchUrl` in `background.js` builds this — confirmed against the
+live site: `q` and `a` are exactly what GrabJobs' own "What" and "Where"
+boxes send.
+
+```
+a.link-card                     <- the card, and the job's own link
+  h2                             <- title
+  h3                             <- company
+  span.mx-2.text-sm (1st)        <- job type ("Full Time")
+  span.mx-2.text-sm (2nd)        <- location ("Romania" or a city)
+  p, text starting "Posted "     <- posted date
+```
+
+With no `a.link-card` on the page (a rebuild dropped the class), any
+`a[href*="/job/"]` stands in, flagged as layout drift.
+
+- **Pages.** One search page at a time, as on Dice: a full page reload, not a
+  route change. Once every job on the page is done, the pager's "Next" link
+  is clicked, found inside the pager's own wrapper first, then anywhere on
+  the page.
+- **Job page.** Its own full page, linked straight from the card (no pane, no
+  tab-opened-in-place). The description is everything under the heading that
+  reads "Job Description — <title>" (`h2.card-title`, with any heading
+  matching that text standing in in case of drift).
+- **Bot check.** GrabJobs sits behind Cloudflare too, and can show the same
+  kind of human check as Indeed — a checkbox challenge, not just an
+  auto-passing interstitial. `content-grabjobs.js` reports `blocked` for it by
+  Cloudflare's own DOM markers (locale-independent: GrabJobs' challenge copy
+  showed up in Portuguese and English in testing, by IP and browser locale),
+  and the run pauses exactly as Indeed's does — see "The human check" above.
 
 ## What a caught item shows
 

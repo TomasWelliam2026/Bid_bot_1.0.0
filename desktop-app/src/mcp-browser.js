@@ -268,6 +268,33 @@ class McpBrowser extends EventEmitter {
     this.setState("disconnected", "the browser closed, or the MCP server stopped");
   }
 
+  // Moves this same connection — same client, same chrome-devtools-mcp
+  // subprocess — to a different profile of the browser it is already
+  // attached to, in place: no disconnect, no new connection, so Chrome's
+  // own "Allow remote debugging?" (asked once per connection, not once per
+  // profile) is never asked again just for picking a different profile of
+  // a browser already allowed. Only valid while actually connected to an
+  // attach-mode browser — the caller (main.js's app:chooseProfile) only
+  // calls this for that case.
+  async retarget({ profile, label }) {
+    if (this.state !== "connected") throw new Error("not connected");
+    // Tab ownership ("ours") is scoped to the profile being worked in —
+    // reset it for the new one, same as a fresh connect would, but without
+    // touching the client/transport/tabs themselves (those are the
+    // browser's, not the profile's).
+    this.ours.clear();
+    this.opened.clear();
+    this.firstListed.clear();
+    this.missing.clear();
+    this.markerChecked.clear();
+    this.profileScope = profile || null;
+    if (label) this.browserLabel = label;
+    this.spareTabId = null;
+    this.emit("status", this.status());
+    await this.pollOnce(true);
+    return this.status();
+  }
+
   // timeoutMs overrides the MCP client's own default request timeout (a
   // flat 60s), for a call expected to run longer than that — the script a
   // tool like evaluate_script runs is this app's own, and can legitimately
