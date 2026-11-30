@@ -88,6 +88,23 @@ const SOURCES = {
     script: "content-grabjobs.js",
     searchUrl: (search) => grabJobsSearchUrl(search),
     nextPage: true
+  },
+  // CodeMind Jobs: an account-gated board with no search of its own in the
+  // address — every search lives in the page's own client state, never the
+  // URL, so searchUrl always answers the same fixed page; content-codemind.js
+  // drives the real search form itself, from the search carried in each
+  // START_STREAM's own message (see inPageSearch and startOptionsFor).
+  // Two-pane, like Indeed/Glassdoor/ZipRecruiter: a card is clicked and its
+  // job read beside the list, no tab of its own.
+  codemind: {
+    name: "CodeMind Jobs",
+    searched: true,
+    patterns: ["https://jobs.codemind.site/*"],
+    script: "content-codemind.js",
+    searchUrl: () => "https://jobs.codemind.site/",
+    inPageSearch: true,
+    readsInPane: true,
+    nextPage: true
   }
 };
 
@@ -1317,6 +1334,16 @@ function searchPageUrl(source, search, term) {
   return source.url;
 }
 
+// The options START_STREAM is sent, scoped to one term, for a board whose
+// search lives in the message rather than in the page's own address — an
+// `inPageSearch` board (CodeMind: see its content script). Every other board
+// reads its term from the URL `searchPageUrl` already built, so the message
+// itself is passed through unchanged for them.
+function startOptionsFor(source, search, term, base) {
+  if (!source.inPageSearch || !search) return base;
+  return { ...base, search: { ...search, role: term } };
+}
+
 // The run's search terms, in order, and which one it is on.
 let runSearch = null;
 let runTerms = [];
@@ -1365,6 +1392,10 @@ async function nextTermWhenDone() {
 
     if (source.api) {
       await readApiPage(source, signal);
+    } else if (source.inPageSearch) {
+      // No page of its own to navigate to for the next term: the same
+      // document is told to search again, in place — see startOptionsFor.
+      await streamFeed(feedTabId, source, startOptionsFor(source, runSearch, term, runOptions), signal);
     } else {
       await chrome.tabs.update(feedTabId, { url: searchPageUrl(source, runSearch, term) });
       await waitForPageChange(feedTabId, tab.url, signal);
@@ -3491,6 +3522,27 @@ function announceManualResult(requestId, payload) {
   return tagged;
 }
 
+// migrateLegacySettings/selectedProfiles/checkExisting are all meant to be
+// quick (local storage reads and a 10s-bounded fetch each) — but every one of
+// them, underneath, depends on this worker's own chrome.* APIs answering at
+// all. If Chrome tears this service worker down mid-await (idling out, or a
+// restart), nothing above ever rejects: the call just never resolves, and
+// without this, generateManual() hangs forever with no way to recover except
+// reloading the whole extension. This races each stage against a timeout of
+// its own so a stalled worker fails loud, in seconds, instead of silently.
+const MANUAL_STAGE_TIMEOUT_MS = 20000;
+
+function withStageTimeout(promise, ms, label) {
+  let timer;
+  const timeout = new Promise((_, reject) => {
+    timer = setTimeout(
+      () => reject(new Error(`${label} took too long (over ${Math.round(ms / 1000)}s) — the browser extension may have gone idle. Try again, or wake the extension's own window first.`)),
+      ms
+    );
+  });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
+
 async function generateManual(input, requestId) {
   const company = String(input?.company || "").trim();
   const title = String(input?.title || "").trim();
@@ -3505,15 +3557,15 @@ async function generateManual(input, requestId) {
   manualBusy = true;
   holdAwake();
   try {
-    await migrateLegacySettings();
-    const selection = await selectedProfiles();
+    await withStageTimeout(migrateLegacySettings(), MANUAL_STAGE_TIMEOUT_MS, "Checking saved settings");
+    const selection = await withStageTimeout(selectedProfiles(), MANUAL_STAGE_TIMEOUT_MS, "Loading linked profiles");
     if (!selection.ok) return announceManualResult(requestId, { ok: false, error: selection.error });
 
     // Asked before the model is, so a posting a profile's tab already holds
     // costs that profile no API call. A check that fails fails open, as on
     // the feed: the job goes ahead and the error is reported beside the result.
     const job = { href: url, company, title };
-    const check = await checkExisting(job, undefined, selection.profiles);
+    const check = await withStageTimeout(checkExisting(job, undefined, selection.profiles), MANUAL_STAGE_TIMEOUT_MS, "Checking whether the collector already has this job");
     if (!check.pending.length) {
       return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
     }
@@ -3535,11 +3587,27 @@ async function generateManual(input, requestId) {
     for (const profile of check.pending) {
       const tell = (stage) => broadcast({ type: "MANUAL_STATUS", stage, profile: profile.name });
       tell("generating");
-      const resume = await generateResume(profile, detail, undefined, tell);
+      // Both calls below have their own internal bounds already (completeChat's
+      // CHAT_GENERATE_TIMEOUT_MS, postJson's SAVE_TIMEOUT_MS) — these outer
+      // ones are a second line of defense against the same MV3 stall this
+      // whole function is already guarding against above: a generous enough
+      // margin to never cut off a real answer, but still bounded, so one
+      // profile stalling can't freeze the panel on "saving…" forever and can't
+      // take the rest of the batch down with it either.
+      let resume;
+      try {
+        resume = await withStageTimeout(generateResume(profile, detail, undefined, tell), CHAT_GENERATE_TIMEOUT_MS + 60000, `${profile.name}: writing the resume`);
+      } catch (err) {
+        resume = { ok: false, error: err?.message || String(err) };
+      }
       const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
       if (resume.ok) {
         tell("saving");
-        result.save = await saveJob(job, detail, resume, undefined, profile.name);
+        try {
+          result.save = await withStageTimeout(saveJob(job, detail, resume, undefined, profile.name), 20000, `${profile.name}: sending the resume to localhost:4500`);
+        } catch (err) {
+          result.save = { ok: false, error: err?.message || String(err) };
+        }
       }
       results.push(result);
     }
@@ -3551,6 +3619,10 @@ async function generateManual(input, requestId) {
       existingOn: check.existing,
       checkError: check.error
     });
+  } catch (err) {
+    // A stage timeout (or any other unexpected throw) lands here instead of
+    // leaving the panel's "Checking…" status up forever with no way out.
+    return announceManualResult(requestId, { ok: false, error: err?.message || String(err) });
   } finally {
     manualBusy = false;
     releaseAwake();
@@ -4267,7 +4339,7 @@ async function preflight(options = {}) {
   const sourceKey = options.source || "jobright";
   const source = SOURCES[sourceKey];
   if (!source) {
-    add("board", "Job board", "fail", `${sourceKey} has no fetcher yet — pick Jobright, Dice, Glassdoor, Himalayas, Indeed or ZipRecruiter`);
+    add("board", "Job board", "fail", `${sourceKey} has no fetcher yet — pick Jobright, Dice, Glassdoor, GrabJobs, CodeMind Jobs, Himalayas, Indeed or ZipRecruiter`);
   } else if (source.searched && !searchTerms(options.search).length) {
     add("board", "Job board", "fail", `${source.name}: no search set — add one under Search Settings`);
   } else {
@@ -4330,7 +4402,7 @@ async function handle(msg) {
       const sourceKey = msg.options?.source || "jobright";
       const source = SOURCES[sourceKey];
       if (!source) {
-        return { ok: false, error: `${sourceKey} is not supported yet — only Jobright, Dice, Glassdoor, Himalayas, Indeed and ZipRecruiter` };
+        return { ok: false, error: `${sourceKey} is not supported yet — only Jobright, Dice, Glassdoor, GrabJobs, CodeMind Jobs, Himalayas, Indeed and ZipRecruiter` };
       }
 
       // The panel's search terms, searched one after the other.
@@ -4375,7 +4447,8 @@ async function handle(msg) {
       }
 
       const tabId = await openFeedTab(source, searchPageUrl(source, search, terms[0]));
-      const reply = await tell(tabId, { type: "START_STREAM", options: msg.options }, source.script);
+      const startOptions = startOptionsFor(source, search, terms[0], msg.options);
+      const reply = await tell(tabId, { type: "START_STREAM", options: startOptions }, source.script);
 
       // A human check in front of the list is waited out on its own, not
       // here: the panel would otherwise sit on "Opening…" for as long as it
@@ -4384,7 +4457,7 @@ async function handle(msg) {
       if (reply?.blocked) {
         const signal = runSignal();
         waitForHumanCheck(tabId, source.script, signal, "search")
-          .then(() => streamFeed(tabId, source, msg.options, signal))
+          .then(() => streamFeed(tabId, source, startOptions, signal))
           .catch((err) => wasStopped(err) || reportFeedError(err));
       }
 

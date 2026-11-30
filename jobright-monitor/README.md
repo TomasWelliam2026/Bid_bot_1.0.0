@@ -89,8 +89,8 @@ for exactly this case.
 ## Dice
 
 The **job board** select under Auto/Manual picks where Auto fetches from:
-Jobright (everything above), Dice, Glassdoor, GrabJobs, Indeed or
-ZipRecruiter. Monster is listed but has no fetcher yet, so Start stays off
+Jobright (everything above), CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed
+or ZipRecruiter. Monster is listed but has no fetcher yet, so Start stays off
 for it.
 
 With Dice, Start opens a fixed search (`DICE_SEARCH_URL` in `background.js`:
@@ -354,6 +354,60 @@ With no `a.link-card` on the page (a rebuild dropped the class), any
   Cloudflare's own DOM markers (locale-independent: GrabJobs' challenge copy
   showed up in Portuguese and English in testing, by IP and browser locale),
   and the run pauses exactly as Indeed's does — see "The human check" above.
+
+## CodeMind Jobs
+
+CodeMind Jobs is account-gated (you must be signed in) and keeps its whole
+search in client state — the address bar never changes, no query string, no
+route, however the search or the page changes. So there is no URL for Start
+to open with the search baked in, the way every other board's does. Instead,
+`content-codemind.js` drives the real search form itself — the same boxes
+and dropdowns a person uses — each time the search actually changes, and
+reads jobs beside the list, in the right-hand pane, like Indeed/Glassdoor/
+ZipRecruiter: a card is clicked and its job read there, no tab of its own,
+no navigation at all.
+
+Because of that, this board needed its own plumbing in `background.js`:
+`SOURCES.codemind` is marked `inPageSearch`, so `searchUrl` always answers
+the same fixed page (there being no other URL to give), and each
+`START_STREAM` carries the search itself in its own message — including
+when a run moves on to its next term — rather than relying on the tab
+navigating to a new address, which is how every other board tells its
+content script what to look for. See `startOptionsFor` and the
+`inPageSearch` branch in `nextTermWhenDone`.
+
+```
+li[class*="group/row"]      <- the card, inside the scrollable left-hand list
+  a[href^="/jobs/"]         <- title link; title = its text, link = its href
+  span (leaves)              <- company, salary, badges, skills, posted age,
+                                 match score — read best-effort, by position
+```
+
+- **The search form.** The keyword box (`Search jobs, skills or companies`)
+  and the Location/Work type dropdown triggers are found by `aria-label`
+  (`Work from: …`/`Work type`), not by their current value, so they still
+  match after a different search changed what they show. "New search" is
+  pressed first, clearing whatever a previous run — or the account's own
+  last visit — left selected, before this run's own role, location and
+  Remote are set and Search is pressed. A later `START_STREAM` for the same
+  search (a retry, a reconnect) skips all of this and just resumes scanning;
+  only a search that actually changed re-drives the form.
+- **Not confirmed against the live site: the Work type dropdown's own
+  checkboxes.** They're read out by their label text ("Remote"), since
+  nothing more specific was found on them. If a run's Remote-only setting
+  never seems to take, `ensureRemote` in `content-codemind.js` is the place
+  to adjust.
+- **Pages.** Plain Prev/Next buttons, `button[aria-label="Next page"]`, next
+  to "N / 100" — results are capped at 100 pages of 20, however large the
+  count above the list says.
+- **Job page.** The whole description is one `<section>`: the "About the
+  job" heading's closest section, heading included — "Primary
+  Responsibilities", "Required Qualifications" and the rest are subheadings
+  inside that same section, not sections of their own. "At a glance" (an AI
+  summary) and "Your match" (this account's own skill-overlap score), both
+  shown above it, are not the real description and are left out.
+- **No LinkedIn rule, no bot check.** This is your own account's page, not a
+  third party's search results, so neither applies.
 
 ## What a caught item shows
 

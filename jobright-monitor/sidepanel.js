@@ -45,15 +45,17 @@ function syncButtons() {
 // Job board
 //
 // The picker under Auto/Manual says where Auto fetches jobs from. Jobright,
-// Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter each have a content
-// script; every searched board but Jobright opens at the search the form
-// below asks for rather than a fixed page.
+// CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter each have
+// a content script; every searched board but Jobright opens at the search
+// the form below asks for — CodeMind Jobs by driving its own search form in
+// place rather than a URL, since it keeps no search in its address at all.
 // Monster can be picked but has no fetcher yet, so Start stays off and the
 // panel says why. The choice is remembered in this panel's own storage.
 // ---------------------------------------------------------------------------
 
 const SOURCE_NAMES = {
   jobright: "Jobright",
+  codemind: "CodeMind Jobs",
   dice: "Dice",
   glassdoor: "Glassdoor",
   grabjobs: "GrabJobs",
@@ -62,14 +64,15 @@ const SOURCE_NAMES = {
   monster: "Monster",
   ziprecruiter: "ZipRecruiter"
 };
-const SUPPORTED_SOURCES = new Set(["jobright", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
+const SUPPORTED_SOURCES = new Set(["jobright", "codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
 // Boards the search form applies to. Jobright's feed is its own recommendations.
-const SEARCHABLE_SOURCES = new Set(["dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
+const SEARCHABLE_SOURCES = new Set(["codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
 // Boards searched through an API: no tab, so no browser needed.
 const API_SOURCES = new Set(["himalayas"]);
 // What the status line says while a run opens that board's page.
 const SOURCE_OPENING = {
   jobright: "Opening jobright.ai/jobs/recommend…",
+  codemind: "Opening the CodeMind Jobs search…",
   dice: "Opening the Dice job search…",
   glassdoor: "Opening the Glassdoor job search…",
   grabjobs: "Opening the GrabJobs job search…",
@@ -1016,7 +1019,7 @@ function selectSource(source) {
   sourceNoteEl.hidden = supported;
   sourceNoteEl.textContent = supported
     ? ""
-    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter fetch jobs for now.`;
+    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter fetch jobs for now.`;
   try {
     localStorage.setItem(SOURCE_KEY, source);
   } catch {

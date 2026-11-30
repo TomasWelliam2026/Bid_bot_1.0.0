@@ -10,5 +10,4 @@ desktop-app/build/
 release/
 
 # Runtime logs
-desktop-app/app-stdout.log
-desktop-app/app-stderr.log
+desktop-app/*.log

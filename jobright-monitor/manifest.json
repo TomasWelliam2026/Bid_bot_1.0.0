@@ -16,6 +16,7 @@
     "https://*.indeed.com/*",
     "https://himalayas.app/*",
     "https://grabjobs.co/*",
+    "https://jobs.codemind.site/*",
     "https://www.linkedin.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
@@ -63,6 +64,11 @@
     {
       "matches": ["https://grabjobs.co/*"],
       "js": ["content-grabjobs.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://jobs.codemind.site/*"],
+      "js": ["content-codemind.js"],
       "run_at": "document_idle"
     }
   ],
