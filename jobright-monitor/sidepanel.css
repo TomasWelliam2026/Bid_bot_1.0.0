@@ -10,6 +10,13 @@
  *                    otherwise beats the built-in [hidden] rule
  */
 
+/* A button whose click needs the picked profile's browser extension
+   connected, greyed out while it isn't (title attr carries the why). */
+.ext-offline {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
 /* ==========================================================================
    Tokens
    ========================================================================== */
@@ -397,10 +404,10 @@ header {
   gap: var(--gap);
   flex-wrap: wrap;
 }
-/* Start, Stop, Clear: the column's three equal parts. */
+/* Start, Stop, Force Stop, Clear: one row, four equal parts. */
 #auto-controls > .controls {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 #auto-controls > .controls button { min-width: 0; height: var(--control); padding: 0 8px; }
 

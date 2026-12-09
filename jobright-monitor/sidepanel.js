@@ -11,6 +11,7 @@ const listEl = $("list");
 const statusEl = $("status");
 const startEl = $("start");
 const stopEl = $("stop");
+const forceStopEl = $("forceStop");
 const queueEl = $("queue");
 
 // Keep in step with MAX_ITEMS in content.js and MAX_STORED in background.js.
@@ -577,6 +578,14 @@ chrome.runtime.onMessage.addListener((msg) => {
     queueRunning = s.draining;
     syncButtons();
     showStage(s.active);
+    // Real progress is coming through, so whatever preflight last reported
+    // (even a failed check) is stale now — fold the banner back to quiet.
+    if (s.draining && !preflightEl.hidden && preflightEl.className.includes("fail")) {
+      preflightSummaryEl.textContent = "✓ Running";
+      preflightEl.className = "preflight ok";
+      preflightEl.open = false;
+      showPreflightList();
+    }
     queueEl.hidden = !s.draining && !s.pending;
     const tally = captureRun
       ? `${s.visited} read and captured`
@@ -710,6 +719,7 @@ function showPreflight(checks) {
 
 async function runPreflight(options) {
   const reply = await send({ type: "PREFLIGHT", options });
+  if (reply.stopped) return { stopped: true };
   const checks = reply.ok ? reply.checks : [{ key: "worker", label: "Bid Bot", state: "fail", detail: reply.error }];
   // The desktop app adds the one thing only it knows: the browser. An API
   // board works without one.
@@ -736,6 +746,9 @@ startEl.addEventListener("click", async () => {
   setStatus("Checking everything a run needs…", "live");
   const ready = await runPreflight({ source: jobSource, search, capture });
   syncButtons();
+  // Force Stop already set the status and reset the buttons while this was
+  // in flight — leave it as is instead of overwriting it with "Not started".
+  if (ready?.stopped) return;
   if (!ready) {
     setStatus("Not started — fix the items marked ✕, then press Start again.", "err");
     if (search && !search.role) {
@@ -781,6 +794,26 @@ stopEl.addEventListener("click", async () => {
       : `Stopped with errors: ${reply.error}`,
     reply.ok ? "" : "err"
   );
+});
+
+// Stop only ever reaches the feed and the visit queue — both already gone
+// the moment either one isn't actually running, which is exactly when
+// something else can get stuck with no Stop to press: a preflight check
+// waiting on the app, or a Manual Generate waiting on a real ChatGPT call.
+// Force Stop resets this panel immediately, not waiting on a round trip, and
+// separately tells the worker to cancel whatever it was waiting on too —
+// so it always works, no matter what the buttons above look like right now.
+forceStopEl.addEventListener("click", () => {
+  feedRunning = false;
+  queueRunning = false;
+  verifyPaused = false;
+  verifyNoticeEl.hidden = true;
+  syncButtons();
+  manualGenerateEl.disabled = false;
+  pendingManualRequestId = null;
+  if (catchJobEl) catchJobEl.disabled = false;
+  setStatus("Force stopped.");
+  send({ type: "FORCE_STOP" }).catch(() => {});
 });
 
 // ---------------------------------------------------------------------------
@@ -1011,9 +1044,11 @@ function selectSource(source) {
   searchEl.hidden = !SEARCHABLE_SOURCES.has(source);
   $("searchNote").hidden = !searchEl.hidden;
   $("searchLegend").textContent = `${SOURCE_NAMES[source]} search`;
-  // Himalayas goes by country, as Indeed does, and has only remote jobs.
-  $("searchCountryField").hidden = source !== "indeed" && source !== "himalayas";
-  // Glassdoor is searched across the United States; see glassdoorSearchUrl.
+  // Himalayas and Glassdoor go by country, as Indeed does; Himalayas has only
+  // remote jobs.
+  $("searchCountryField").hidden = source !== "indeed" && source !== "himalayas" && source !== "glassdoor";
+  // Glassdoor is searched across the whole picked country, not a city; see
+  // glassdoorSearchUrl.
   $("searchLocationField").hidden = source === "glassdoor" || source === "himalayas";
   const supported = SUPPORTED_SOURCES.has(source);
   sourceNoteEl.hidden = supported;
@@ -1244,7 +1279,8 @@ manualGenerateEl.addEventListener("click", async () => {
   if (!reply.requestId) {
     pendingManualRequestId = null;
     manualGenerateEl.disabled = false;
-    if (!reply.ok) showManualStatus(`Failed: ${reply.error}`, "warn");
+    if (reply.stopped) showManualStatus("Stopped.");
+    else if (!reply.ok) showManualStatus(`Failed: ${reply.error}`, "warn");
     return;
   }
 
@@ -1493,6 +1529,23 @@ const BUILTIN_MODELS = modelEl.innerHTML; // the HTML's own options, Custom… i
 const loadModelsEl = $("loadModels");
 const modelsStatusEl = $("modelsStatus");
 
+// Every send() here — even a plain API-key call like TEST_CONNECTION or
+// LIST_MODELS — is still routed through the picked profile's extension (see
+// main.js's rt:send), so right after launch, or right after switching
+// profiles, there's a real gap where that extension hasn't (re)connected yet
+// and any click here would just come back "that profile's extension is not
+// connected". Grey the buttons out and say so instead of letting them fail.
+const extOffline = () => !!window.bidbotDesktop && !window.bidbotDesktop.connected;
+
+function syncExtGatedButtons() {
+  const offline = extOffline();
+  loadModelsEl.title = offline ? "Waiting for the browser extension to connect…" : "";
+  testConnectionEl.title = offline ? "Waiting for the browser extension to connect…" : "";
+  loadModelsEl.classList.toggle("ext-offline", offline);
+  testConnectionEl.classList.toggle("ext-offline", offline);
+}
+window.addEventListener("bidbot-profile-changed", syncExtGatedButtons);
+
 function showModelsStatus(text, kind = "") {
   modelsStatusEl.hidden = !text;
   modelsStatusEl.className = `hint ${kind}`.trim();
@@ -1535,6 +1588,10 @@ async function loadModels(apiKey) {
   apiKey = String(apiKey || "").trim();
   if (!apiKey) {
     showModelsStatus("Enter an API key first — the list is the models that key can use.", "warn");
+    return;
+  }
+  if (extOffline()) {
+    showModelsStatus("Waiting for the browser extension to connect…", "warn");
     return;
   }
   loadModelsEl.disabled = true;
@@ -2242,6 +2299,7 @@ reloadProfilesEl.addEventListener("click", loadProfiles);
 
 // ---------------------------------------------------------------------------
 // Test connection
+
 //
 // Uses whatever is currently typed in API key and Model, not the saved
 // profile — the point is to check a key or model before committing to Save,
@@ -2252,6 +2310,7 @@ reloadProfilesEl.addEventListener("click", loadProfiles);
 
 const testConnectionEl = $("testConnection");
 const testStatusEl = $("testStatus");
+syncExtGatedButtons(); // both elements this reaches for now exist
 
 function showTestStatus(text, kind = "") {
   testStatusEl.hidden = !text;
@@ -2260,6 +2319,10 @@ function showTestStatus(text, kind = "") {
 }
 
 testConnectionEl.addEventListener("click", async () => {
+  if (extOffline()) {
+    showTestStatus("Waiting for the browser extension to connect…", "warn");
+    return;
+  }
   const method = gptMethod();
   let request;
   if (method === "auto") {

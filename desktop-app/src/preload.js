@@ -1448,9 +1448,18 @@ function buildBar() {
       case "FEED_DONE":
         return `feed done — ${message.reason || ""}`.trim();
       case "DETAIL_STATUS":
-        return message.status?.active ? `${message.status.active.stage}: ${message.status.active.title}` : null;
+        // "" (not null) once the job clears — null here would leave a Stop/Force
+        // Stop's last "waiting: …" line stuck forever, since the listener below
+        // only overwrites profileLogs when logLineFor returns non-null.
+        return message.status?.active ? `${message.status.active.stage}: ${message.status.active.title}` : "";
       case "MANUAL_STATUS":
         return `${message.stage}${message.profile ? ` (${message.profile})` : ""}`;
+      // Sent once a Manual Generate run settles (success or failure), so its
+      // last stage ("saving (...)") does not sit here forever — a Manual run
+      // only ever reports stages up to its last one, with nothing after to
+      // overwrite this with once it is actually done.
+      case "MANUAL_IDLE":
+        return "";
       case "TERM_STARTED":
         return `searching “${message.term}” (${message.index + 1}/${message.total})`;
       case "RECRUITER_SEND_STATUS":
@@ -1462,7 +1471,7 @@ function buildBar() {
 
   ipcRenderer.on("rt:profileMessage", (_e, { profileId, message }) => {
     const line = logLineFor(message);
-    if (line) profileLogs.set(profileId, line);
+    if (line !== null) profileLogs.set(profileId, line);
     if (!linkPanel.hidden) renderLinkRows();
   });
   ipcRenderer.on("app:profileStatus", (_e, status) => {
@@ -1539,6 +1548,24 @@ function buildBar() {
     // happens to fire — immediate, rather than "eventually".
     if (!linkPanel.hidden) renderLinkRows();
     await connectCurrent();
+    checkPickedProfileReadiness(profile?.name || c.browser);
+  }
+
+  // The same settings gate the splash runs at launch, run again for
+  // whichever profile was just picked — its extension connection and its
+  // saved settings are both different from whatever the previous profile
+  // had, so a "ready" from before is no reason to assume this one is too.
+  // Without this, Generate on a freshly-picked, still-reconnecting profile
+  // just failed with "timed out waiting for the extension" and nothing on
+  // screen to explain why.
+  async function checkPickedProfileReadiness(name) {
+    openSplashGate({
+      progressChannel: "app:profileLoadProgress",
+      readinessChannel: "app:profileReadiness",
+      title: `Checking ${name || "this profile"}…`,
+      fallbackMs: 60000
+    });
+    ipcRenderer.invoke("app:checkProfileReadiness").catch(() => {});
   }
 
   // The circle list refreshes itself — no Refresh button. A newly opened
@@ -1607,79 +1634,214 @@ function watchFinishedActions() {
 
 // Shown the instant the panel loads, over whatever half-populated state the
 // page is in until its one startup round trip (app:state, see main.js) has
-// actually finished loading everything already stored — a browser scan, the
-// collector's bid profiles, which bid profile is linked to which browser
-// profile, Octo Browser's folders. Nothing it waits on needs a person to type
-// something in first (an API key, say): those stay blank either way, so
-// there is nothing here that could wait forever on one. The 12s fallback
-// below is only for the case something else goes wrong.
-function createSplash() {
+// actually finished: a browser scan, the collector's bid profiles, which bid
+// profile is linked to which browser profile, Octo Browser's folders, the
+// picked profile's extension actually connecting, and one automated ChatGPT
+// test run with whatever key is already saved. Nothing here needs a person
+// to type something in first — a missing key just skips that last step
+// rather than waiting on one — so nothing here can wait forever on its own;
+// the fallback below is only for the case something else goes wrong.
+//
+// The same gate (openSplashGate, below) is shown again, shorter, whenever a
+// different browser profile is picked in the bar — a different profile
+// means a different extension connection and different saved settings
+// underneath, so whatever the splash last found "ready" doesn't carry over.
+// Without this, picking a profile that was still mid-handshake just sent
+// Generate straight into "timed out waiting for the extension" with nothing
+// on screen explaining why (see pick(), below).
+function injectSplashStyle() {
+  if (document.getElementById("bb-splash-style")) return;
   const style = document.createElement("style");
+  style.id = "bb-splash-style";
   style.textContent = `
-#bb-splash {
+.bb-splash-shell {
   position: fixed; inset: 0; z-index: 2147483000;
   display: flex; flex-direction: column; align-items: center; justify-content: center;
   gap: 14px;
   background: linear-gradient(180deg, #ffffff 0%, #f3f1fc 100%);
   transition: opacity 0.35s ease;
 }
-#bb-splash.bb-splash-gone { opacity: 0; pointer-events: none; }
-#bb-splash .bb-splash-logo { width: 64px; height: 64px; filter: drop-shadow(0 2px 10px rgba(106, 95, 219, 0.25)); }
-#bb-splash .bb-splash-name { font: 700 15px/1.2 "Segoe UI", sans-serif; color: #2c2c3a; letter-spacing: 0.2px; }
-#bb-splash .bb-splash-name b { color: var(--accent, #6a5fdb); }
-#bb-splash .bb-splash-track {
+.bb-splash-shell.bb-splash-gone { opacity: 0; pointer-events: none; }
+.bb-splash-shell .bb-splash-logo { width: 64px; height: 64px; filter: drop-shadow(0 2px 10px rgba(106, 95, 219, 0.25)); }
+.bb-splash-shell .bb-splash-name { font: 700 15px/1.2 "Segoe UI", sans-serif; color: #2c2c3a; letter-spacing: 0.2px; }
+.bb-splash-shell .bb-splash-name b { color: var(--accent, #6a5fdb); }
+.bb-splash-shell .bb-splash-track {
   width: 190px; height: 5px; border-radius: 3px; overflow: hidden;
   background: var(--sunken, #eef0f5); border: 1px solid var(--line, #dcdce6);
 }
-#bb-splash .bb-splash-fill {
+.bb-splash-shell .bb-splash-fill {
   height: 100%; width: 0%; border-radius: inherit;
   background: linear-gradient(90deg, #8a7ffb, var(--accent, #6a5fdb));
   transition: width 0.3s ease;
 }
-#bb-splash .bb-splash-pct { font: 600 11.5px/1 "Segoe UI", sans-serif; color: var(--accent, #6a5fdb); font-variant-numeric: tabular-nums; }
-#bb-splash .bb-splash-label { font: 500 11px/1.3 "Segoe UI", sans-serif; color: var(--muted, #767685); min-height: 14px; }
+.bb-splash-shell.bb-splash-stuck .bb-splash-fill { background: linear-gradient(90deg, #f0a34a, #e2763f); animation: bb-splash-pulse 1.1s ease-in-out infinite; }
+@keyframes bb-splash-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.55; } }
+.bb-splash-shell .bb-splash-pct { font: 600 11.5px/1 "Segoe UI", sans-serif; color: var(--accent, #6a5fdb); font-variant-numeric: tabular-nums; }
+.bb-splash-shell.bb-splash-stuck .bb-splash-pct { color: #c76a1f; }
+.bb-splash-shell .bb-splash-label { font: 500 11px/1.3 "Segoe UI", sans-serif; color: var(--muted, #767685); min-height: 14px; }
+.bb-splash-shell .bb-splash-alert {
+  width: 230px; display: none; align-items: flex-start; gap: 7px; text-align: left;
+  border: 1px solid #f0c48c; background: #fff6ea; border-radius: 8px; padding: 8px 10px;
+  font: 500 11px/1.4 "Segoe UI", sans-serif; color: #9a5c1a;
+}
+.bb-splash-shell.bb-splash-stuck .bb-splash-alert { display: flex; }
+.bb-splash-shell .bb-splash-alert-dot { flex: none; width: 7px; height: 7px; margin-top: 4px; border-radius: 50%; background: #e2763f; }
+.bb-splash-shell .bb-splash-needs {
+  width: 230px; display: flex; flex-direction: column; gap: 10px; align-items: stretch;
+}
+.bb-splash-shell .bb-splash-needs-title { font: 600 12.5px/1.3 "Segoe UI", sans-serif; color: #2c2c3a; text-align: center; }
+.bb-splash-shell .bb-splash-need {
+  display: flex; align-items: center; gap: 8px; width: 100%;
+  border: 1px solid var(--line, #dcdce6); background: #fff; border-radius: 8px;
+  padding: 8px 10px; cursor: pointer; text-align: left; font: inherit;
+}
+.bb-splash-shell .bb-splash-need:hover { border-color: var(--accent, #6a5fdb); background: #faf9ff; }
+.bb-splash-shell .bb-splash-need-dot { flex: none; width: 8px; height: 8px; border-radius: 50%; background: #e2963f; }
+.bb-splash-shell .bb-splash-need-text { min-width: 0; flex: 1; }
+.bb-splash-shell .bb-splash-need-label { font: 600 12px/1.3 "Segoe UI", sans-serif; color: #2c2c3a; }
+.bb-splash-shell .bb-splash-need-detail { font: 500 11px/1.3 "Segoe UI", sans-serif; color: var(--muted, #767685); }
+.bb-splash-shell .bb-splash-need-arrow { flex: none; color: var(--muted, #767685); }
+.bb-splash-shell .bb-splash-continue {
+  margin-top: 2px; align-self: center; border: 0; background: transparent; color: var(--muted, #767685);
+  font: 500 11.5px/1.3 "Segoe UI", sans-serif; cursor: pointer; text-decoration: underline;
+}
 `;
   document.head.appendChild(style);
+}
+
+// What each readiness key opens, in the bar built by buildBar() (always run
+// before either gate can show — see onPanelReady and pick(), below).
+const READINESS_OPEN_FOR = { user: ".bb-user", gpt: ".bb-gpt", link: ".bb-link", extension: ".bb-link" };
+
+// One splash shell, driven by whichever progress/readiness channel names are
+// passed in — loadProgress/readiness for the startup gate (app:state), or
+// profileLoadProgress/profileReadiness for the one shown again on a profile
+// switch (app:checkProfileReadiness). title lets the profile-switch one say
+// whose settings it's checking, rather than the generic startup banner.
+function openSplashGate({ progressChannel, readinessChannel, title, fallbackMs = 25000 }) {
+  injectSplashStyle();
 
   const splash = document.createElement("div");
-  splash.id = "bb-splash";
+  splash.className = "bb-splash-shell";
   splash.setAttribute("role", "status");
   splash.setAttribute("aria-label", "Loading your configuration");
   splash.innerHTML = `
     <img class="bb-splash-logo" alt="" src="${LOGO}">
-    <span class="bb-splash-name"><b>Valiant Sisu</b> Bid Bot</span>
+    <span class="bb-splash-name">${title}</span>
     <div class="bb-splash-track"><div class="bb-splash-fill"></div></div>
     <span class="bb-splash-pct">0%</span>
-    <span class="bb-splash-label">Loading your configuration…</span>`;
+    <span class="bb-splash-label">Loading your configuration…</span>
+    <div class="bb-splash-alert"><span class="bb-splash-alert-dot"></span><span class="bb-splash-alert-text"></span></div>`;
   document.body.prepend(splash);
 
   const fillEl = splash.querySelector(".bb-splash-fill");
   const pctEl = splash.querySelector(".bb-splash-pct");
   const labelEl = splash.querySelector(".bb-splash-label");
+  const alertTextEl = splash.querySelector(".bb-splash-alert-text");
   let done = false;
+  let lastPct = 0;
 
   function dismiss() {
     if (done) return;
     done = true;
     clearTimeout(fallback);
+    offProgress();
+    offReadiness();
     splash.classList.add("bb-splash-gone");
     setTimeout(() => splash.remove(), 400);
   }
 
-  ipcRenderer.on("app:loadProgress", (_e, { step, total, label }) => {
-    const pct = Math.round((step / total) * 100);
+  // Settings are incomplete: say exactly which ones, plainly, rather than
+  // letting the person land on a half-working main interface and guess why.
+  // Each row is also the fix — clicking it takes them straight to that
+  // panel and lets them through, instead of trapping them behind the splash
+  // with no way to reach the very settings that would clear it.
+  function showNeeds(items) {
+    clearTimeout(fallback);
+    const missing = items.filter((i) => !i.ok);
+    splash.classList.remove("bb-splash-stuck");
+    splash.innerHTML = `
+      <img class="bb-splash-logo" alt="" src="${LOGO}">
+      <span class="bb-splash-name">${title}</span>
+      <div class="bb-splash-needs">
+        <span class="bb-splash-needs-title">A few things still need setting up:</span>
+      </div>`;
+    const needs = splash.querySelector(".bb-splash-needs");
+    for (const item of missing) {
+      const row = document.createElement("button");
+      row.type = "button";
+      row.className = "bb-splash-need";
+      row.innerHTML = `
+        <span class="bb-splash-need-dot"></span>
+        <span class="bb-splash-need-text">
+          <span class="bb-splash-need-label">${item.label}</span><br>
+          <span class="bb-splash-need-detail">${item.detail}</span>
+        </span>
+        <span class="bb-splash-need-arrow">›</span>`;
+      row.addEventListener("click", () => {
+        dismiss();
+        const sel = READINESS_OPEN_FOR[item.key];
+        if (sel) document.querySelector(sel)?.click();
+      });
+      needs.appendChild(row);
+    }
+    const cont = document.createElement("button");
+    cont.type = "button";
+    cont.className = "bb-splash-continue";
+    cont.textContent = "Continue without finishing these";
+    cont.addEventListener("click", dismiss);
+    needs.appendChild(cont);
+  }
+
+  let reachedTotal = false;
+  let readiness = null;
+  function maybeFinish() {
+    if (!reachedTotal || readiness === null) return;
+    if (readiness.ready) dismiss();
+    else showNeeds(readiness.items);
+  }
+
+  function onProgress(_e, { step, total, label, stuck }) {
+    // A "stuck" tick (same step as before — the extension still isn't
+    // connected) keeps the bar at whatever percent it already reached
+    // instead of snapping back toward 0, and switches to the alert style
+    // instead of pretending progress is still happening.
+    const pct = Math.max(lastPct, Math.round((step / total) * 100));
+    lastPct = pct;
     fillEl.style.width = `${pct}%`;
     pctEl.textContent = `${pct}%`;
     labelEl.textContent = label;
-    if (step >= total) dismiss();
-  });
+    splash.classList.toggle("bb-splash-stuck", !!stuck);
+    alertTextEl.textContent = stuck ? label : "";
+    if (step >= total && !stuck) {
+      reachedTotal = true;
+      maybeFinish();
+    }
+  }
+  function onReadiness(_e, data) {
+    readiness = data;
+    maybeFinish();
+  }
+  ipcRenderer.on(progressChannel, onProgress);
+  ipcRenderer.on(readinessChannel, onReadiness);
+  function offProgress() { ipcRenderer.removeListener(progressChannel, onProgress); }
+  function offReadiness() { ipcRenderer.removeListener(readinessChannel, onReadiness); }
 
-  // Only a safety net — see the comment above createSplash.
-  const fallback = setTimeout(dismiss, 12000);
+  // Only a safety net. Longer than a plain network wait would need, since
+  // the last couple of steps wait on a real extension handshake and a real
+  // ChatGPT round trip, each with its own bound server-side — this is only
+  // for the case something else goes wrong and readiness itself never
+  // arrives; it still lets the person in rather than leaving them stuck
+  // behind a splash forever.
+  const fallback = setTimeout(dismiss, fallbackMs);
 }
 
 function onPanelReady() {
-  createSplash();
+  openSplashGate({
+    progressChannel: "app:loadProgress",
+    readinessChannel: "app:readiness",
+    title: "<b>Valiant Sisu</b> Bid Bot"
+  });
   buildBar();
   watchFinishedActions();
 }

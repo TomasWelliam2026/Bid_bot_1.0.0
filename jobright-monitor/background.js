@@ -7,6 +7,25 @@
 // broadcast() below are ever used, since it wraps both.
 import { sendAppRequest } from "./bridge.js";
 
+// Force Stop needs to cancel an appRequest round trip that is waiting on the
+// app — a slow collector, a stuck ChatGPT tab, a preflight check that never
+// comes back — which plain Stop can't reach (Stop only ever touched the feed
+// tab and the visit queue). Every call the panel should be able to cut off
+// mid-flight goes through this instead of sendAppRequest directly, so
+// abortInFlightAppRequests() below can reach all of them at once.
+const inFlightAppRequests = new Set();
+
+function trackedAppRequest(payload) {
+  const controller = new AbortController();
+  inFlightAppRequests.add(controller);
+  return sendAppRequest(payload, { signal: controller.signal }).finally(() => inFlightAppRequests.delete(controller));
+}
+
+function abortInFlightAppRequests() {
+  for (const controller of inFlightAppRequests) controller.abort();
+  inFlightAppRequests.clear();
+}
+
 const ORIGINS = ["https://jobright.ai", "https://www.jobright.ai"];
 const TARGET = `${ORIGINS[0]}/jobs/recommend`;
 const RECOMMEND_PATTERNS = ORIGINS.map((o) => `${o}/jobs/recommend*`);
@@ -1225,16 +1244,25 @@ function zipRecruiterSearchUrl(search) {
   return url.href;
 }
 
-// Glassdoor's own search address, across the United States. Its jobs.htm form
-// forwards here too, but loses the filters on the way. The numbers are where
-// the location and the keyword sit in the path. A city would need Glassdoor's
-// own code for it, so the panel's Where is not used here.
-const GLASSDOOR_LOCATION = "united-states";
+// Glassdoor's own search address, picked by the panel's Country — keep in
+// step with #searchCountry in sidepanel.html. Its jobs.htm form forwards here
+// too, but loses the filters on the way. The numbers are where the location
+// and the keyword sit in the path. A city would need Glassdoor's own location
+// id for it, which this doesn't have, so the panel's Where still isn't used —
+// only Country narrows it, to that whole country's postings.
+const GLASSDOOR_COUNTRIES = {
+  US: "united-states", GB: "united-kingdom", CA: "canada", AU: "australia", IN: "india",
+  DE: "germany", FR: "france", IE: "ireland", NL: "netherlands", ES: "spain", IT: "italy",
+  PL: "poland", SE: "sweden", CH: "switzerland", BE: "belgium", AT: "austria", PT: "portugal",
+  SG: "singapore", JP: "japan", PH: "philippines", AE: "united-arab-emirates", ZA: "south-africa",
+  NZ: "new-zealand", BR: "brazil", MX: "mexico"
+};
 function glassdoorSearchUrl(search) {
+  const location = GLASSDOOR_COUNTRIES[search.country] || GLASSDOOR_COUNTRIES.US;
   const keyword = search.role.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const start = GLASSDOOR_LOCATION.length + 1;
+  const start = location.length + 1;
   const url = new URL(
-    `https://www.glassdoor.com/Job/${GLASSDOOR_LOCATION}-${keyword}-jobs-SRCH_IL.0,${GLASSDOOR_LOCATION.length}_KO${start},${start + keyword.length}.htm`
+    `https://www.glassdoor.com/Job/${location}-${keyword}-jobs-SRCH_IL.0,${location.length}_KO${start},${start + keyword.length}.htm`
   );
   if (search.postedDays) url.searchParams.set("fromAge", String(search.postedDays));
   if (search.remote) url.searchParams.set("remoteWorkType", "1");
@@ -3411,222 +3439,304 @@ async function saveJob(job, detail, resume, signal, user) {
 // reach it: this pass carries no signal, only generateResume's own timeout.
 // ---------------------------------------------------------------------------
 
-// The pasted text, as the markup /save-data stores in job_des. A scraped job
-// arrives as the page's own HTML; typed text has none, so its blank lines are
-// turned into paragraphs and its single newlines into breaks, escaped first so
-// a posting that mentions a tag cannot inject one.
-const manualDescriptionHtml = (text) =>
-  text
-    .split(/\n{2,}/)
-    .map((block) => block.trim())
-    .filter(Boolean)
-    .map((block) => `<p>${escapeHtml(block).replace(/\n/g, "<br>")}</p>`)
-    .join("\n");
-
 // ---------------------------------------------------------------------------
-// Catch Job — reading the LinkedIn job the user is looking at, for a profile
-// reached through the connector extension. The same idea as
+// Catch Job — reading the job the user is looking at, for a profile reached
+// through the connector extension. The same idea as
 // desktop-app/src/mcp-browser.js's catchJob() (a CDP connection's own
 // version, used for a profile connected the older way), kept in step by
 // hand: an extension and the Node app can't share a file across that
-// boundary, so the reading function itself is duplicated here, verbatim.
+// boundary, so the reading functions themselves are duplicated there,
+// verbatim, for whichever of these also has a CDP-mode reader.
+//
+// LinkedIn is read directly. Everything else here exists because of
+// workremotely.eu: it is an aggregator whose own listing pages carry no job
+// description at all — only "Apply", which lands on the employer's real
+// application page, hosted on whichever ATS that employer happens to use.
+// Sampling its own "Apply" links turned up six: Greenhouse, Ashby, Recruitee,
+// Teamtailor, Breezy, and Remote's own apply.remote.com (for jobs at Remote
+// itself) — each with its own page shape, so each gets its own reader below,
+// matched by hostname. A reader is added here once, and every job board that
+// happens to route through that same ATS benefits, not just workremotely.eu.
 // ---------------------------------------------------------------------------
 
-function isLinkedInJobUrl(url) {
-  try {
-    const { hostname, pathname } = new URL(url);
-    return /(^|\.)linkedin\.com$/.test(hostname) && pathname.startsWith("/jobs");
-  } catch {
-    return false;
+// Each entry: `match(url)` says whether a tab is this site's kind of job
+// page; `read` runs inside that tab via chrome.scripting.executeScript, so —
+// like readLinkedInJob always has — it can use nothing from this file's own
+// scope: no closures, no imports, pure DOM/document/location only.
+const JOB_READERS = [
+  {
+    name: "LinkedIn",
+    match: (url) => {
+      try {
+        const { hostname, pathname } = new URL(url);
+        return /(^|\.)linkedin\.com$/.test(hostname) && pathname.startsWith("/jobs");
+      } catch {
+        return false;
+      }
+    },
+    // The description is all in the page even while "… more" shows only its
+    // start.
+    read: function readLinkedInJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "About the job");
+
+      let box = document.querySelector("#job-details");
+      for (let el = heading; el && !box; el = el.parentElement) {
+        box = el.querySelector('[data-testid="expandable-text-box"]');
+      }
+      let description = text(box);
+      for (let el = heading; el && !description; el = el.parentElement) {
+        if (text(el).length > text(heading).length) description = text(el).slice(text(heading).length).trim();
+      }
+
+      // "AI Data Engineer III | Rimini Street | LinkedIn"; unread messages
+      // put "(3) " in front.
+      const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
+      if (parts.at(-1) === "LinkedIn") parts.pop();
+      const company = parts.length > 1 ? parts.pop() : "";
+
+      const id = new URLSearchParams(location.search).get("currentJobId") || /\/jobs\/view\/(\d+)/.exec(location.pathname)?.[1];
+      return {
+        visible: document.visibilityState === "visible",
+        company,
+        title: parts.join(" | ").trim(),
+        url: id ? `https://www.linkedin.com/jobs/view/${id}/` : "",
+        // The "… more" button sits inside the text box.
+        description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
+      };
+    }
+  },
+  {
+    name: "Greenhouse",
+    match: (url) => {
+      try {
+        return new URL(url).hostname === "job-boards.greenhouse.io";
+      } catch {
+        return false;
+      }
+    },
+    // Plain server-rendered HTML, the same across every company that uses
+    // it — both the title tag and the description div are stable, not
+    // hashed, so a direct selector is the right call here.
+    read: function readGreenhouseJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "Job Application for <Title> at <Company>".
+      const m = /^Job Application for (.+?) at (.+)$/.exec(document.title);
+      const title = m ? m[1] : text(document.querySelector("h1"));
+      const company = m ? m[2] : "";
+      const description = text(document.querySelector(".job__description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Ashby",
+    match: (url) => {
+      try {
+        return /(^|\.)ashbyhq\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // Ashby exposes stable, non-hashed class names for exactly this purpose
+    // (ashby-job-posting-description) — no fallback needed.
+    read: function readAshbyJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Title> @ <Company>".
+      const parts = document.title.split(" @ ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" @ ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+      const description = text(document.querySelector(".ashby-job-posting-description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Recruitee",
+    match: (url) => {
+      try {
+        return /(^|\.)recruitee\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // A React app with per-build hashed class names (sc-xxxxx-N) — not safe
+    // to hardcode. document.title and <h1> are stable; the description is
+    // found generically, as the largest block of real content in <main>.
+    read: function readRecruiteeJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Company> - <Title>".
+      const parts = document.title.split(" - ");
+      const company = parts.length > 1 ? parts[0] : "";
+      const title = parts.length > 1 ? parts.slice(1).join(" - ") : text(document.querySelector("h1"));
+
+      // The biggest element that is not just passing its own text through
+      // from a single child — which rules out <main> and other wrappers,
+      // and leaves the actual prose block the page is built around.
+      const root = document.querySelector("main") || document.body;
+      let best = null, bestLen = 0;
+      for (const el of root.querySelectorAll("div, section, article")) {
+        const len = text(el).length;
+        if (len <= bestLen || len < 200) continue;
+        const childLen = Math.max(0, ...[...el.children].map((c) => text(c).length));
+        if (childLen < len * 0.98) {
+          best = el;
+          bestLen = len;
+        }
+      }
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description: text(best) };
+    }
+  },
+  {
+    name: "Teamtailor",
+    match: (url) => {
+      try {
+        return /(^|\.)teamtailor\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // Tailwind-style utility classes, not stable hooks to target directly —
+    // same generic "biggest block" approach as Recruitee. Title order is the
+    // opposite of Recruitee's, though: "<Title> - <Company>" here.
+    read: function readTeamtailorJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const parts = document.title.split(" - ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" - ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+
+      const root = document.querySelector("main") || document.body;
+      let best = null, bestLen = 0;
+      for (const el of root.querySelectorAll("div, section, article")) {
+        const len = text(el).length;
+        if (len <= bestLen || len < 200) continue;
+        const childLen = Math.max(0, ...[...el.children].map((c) => text(c).length));
+        if (childLen < len * 0.98) {
+          best = el;
+          bestLen = len;
+        }
+      }
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description: text(best) };
+    }
+  },
+  {
+    name: "Breezy",
+    match: (url) => {
+      try {
+        return /(^|\.)breezy\.hr$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // A stable ".description" class, the same on every company's posting.
+    read: function readBreezyJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Title> at <Company>".
+      const parts = document.title.split(" at ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" at ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+      const description = text(document.querySelector(".description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Remote",
+    match: (url) => {
+      try {
+        return new URL(url).hostname === "apply.remote.com";
+      } catch {
+        return false;
+      }
+    },
+    // Remote is an Employer-of-Record platform: this page is its own
+    // multi-tenant ATS, and — unlike the others above — it names neither the
+    // client company nor its own name anywhere obvious on the page (no
+    // meta tag, no title suffix). TODO: a real client-company name for a job
+    // hosted here needs a source this page does not give; "Remote" (the
+    // platform) is used as a placeholder until one turns up.
+    read: function readRemoteJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const title = text(document.querySelector("h1"));
+      const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "Job Description");
+      let description = "";
+      for (let el = heading?.nextElementSibling; el; el = el.nextElementSibling) {
+        const t = text(el);
+        if (t) description += (description ? "\n\n" : "") + t;
+      }
+      return { visible: document.visibilityState === "visible", company: "Remote", title, url: location.href, description };
+    }
   }
+];
+
+function isSupportedJobUrl(url) {
+  return JOB_READERS.some((r) => {
+    try {
+      return r.match(url);
+    } catch {
+      return false;
+    }
+  });
 }
 
-// Runs inside the tab, via chrome.scripting.executeScript — so it can use
-// nothing from this file. The description is all in the page even while
-// "… more" shows only its start.
-function readLinkedInJob() {
-  const text = (el) => (el?.innerText || "").trim();
-  const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "About the job");
-
-  let box = document.querySelector("#job-details");
-  for (let el = heading; el && !box; el = el.parentElement) {
-    box = el.querySelector('[data-testid="expandable-text-box"]');
-  }
-  let description = text(box);
-  for (let el = heading; el && !description; el = el.parentElement) {
-    if (text(el).length > text(heading).length) description = text(el).slice(text(heading).length).trim();
-  }
-
-  // "AI Data Engineer III | Rimini Street | LinkedIn"; unread messages put
-  // "(3) " in front.
-  const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
-  if (parts.at(-1) === "LinkedIn") parts.pop();
-  const company = parts.length > 1 ? parts.pop() : "";
-
-  const id = new URLSearchParams(location.search).get("currentJobId") || /\/jobs\/view\/(\d+)/.exec(location.pathname)?.[1];
-  return {
-    visible: document.visibilityState === "visible",
-    company,
-    title: parts.join(" | ").trim(),
-    url: id ? `https://www.linkedin.com/jobs/view/${id}/` : "",
-    // The "… more" button sits inside the text box.
-    description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
-  };
-}
-
-// The job in the LinkedIn tab being looked at. Only LinkedIn job tabs are
-// read, and a tab that is minimised or covered counts as long as it is the
-// only one.
+// The job in the tab being looked at — any one of the sites JOB_READERS
+// knows, not just LinkedIn. A tab that is minimised or covered counts as
+// long as it is the only one.
 async function catchJobFromTabs() {
-  const tabs = (await chrome.tabs.query({})).filter((t) => isLinkedInJobUrl(t.url || ""));
-  if (!tabs.length) throw new Error("No LinkedIn job is open in this profile — open the job and try again.");
+  const tabs = (await chrome.tabs.query({})).filter((t) => isSupportedJobUrl(t.url || ""));
+  if (!tabs.length) {
+    throw new Error('No supported job page is open in this profile — open the job (LinkedIn, or an "Apply" page from a job board) and try again.');
+  }
   const read = [];
   for (const tab of tabs) {
+    const reader = JOB_READERS.find((r) => {
+      try {
+        return r.match(tab.url || "");
+      } catch {
+        return false;
+      }
+    });
+    if (!reader) continue;
     try {
-      const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: readLinkedInJob });
+      const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: reader.read });
       if (result?.result) read.push(result.result);
     } catch {
       /* this tab couldn't be read (closed mid-check, a chrome:// tab, …) — keep checking the others */
     }
   }
   const job = read.find((r) => r.visible) || (read.length === 1 ? read[0] : null);
-  if (!job) throw new Error("Several LinkedIn job tabs are open — bring the one you want to the front and try again.");
+  if (!job) throw new Error("Several job tabs are open — bring the one you want to the front and try again.");
   if (!job.company || !job.title || !job.description) {
-    throw new Error("That LinkedIn tab shows no job yet — open the job, so its description shows, and try again.");
+    throw new Error("That tab shows no job yet — open the job, so its description shows, and try again.");
   }
   const { visible, ...found } = job;
   return found;
 }
 
-// One at a time: a second Generate while the first is still with the model
-// would spend the key twice on work the panel has nowhere to show.
-let manualBusy = false;
-
-// generateManual can run long enough (a real ChatGPT call, per profile) that
-// the service worker idling out and restarting mid-way is a real possibility,
-// not an edge case — and when that happens, the side panel's open connection
-// to the OLD worker instance can go stale (a known MV3 quirk), so the direct
-// reply this function returns never actually reaches it, even though the
-// work itself completed and saved fine. Rather than only returning the
-// result (which depends on that one connection surviving the whole call),
-// every exit path ALSO broadcasts it — the same chrome.runtime.sendMessage
-// channel MANUAL_STATUS already uses, which the panel listens on
-// continuously rather than through a single request/response round trip, so
-// it still gets through even if the original port that started this request
-// is long gone. requestId lets the panel match the broadcast (or a slow
-// direct reply arriving after it already acted on the broadcast) to the
-// right attempt, and ignore a stale one from an earlier click.
+// Manual Generate used to run entirely here — duplicate check, the ChatGPT
+// call, the resume build, the save — all inside this service worker. That
+// turned out to be exactly why it would hang forever with no recovery: Chrome
+// can kill this worker mid-await with zero warning, silently abandoning
+// whatever it was doing. The whole pipeline now runs in the desktop app
+// instead (desktop-app/src/bid-profiles.js's generateManual), which has no
+// such lifecycle. This function is now only a relay: forward the job,
+// broadcast whatever comes back. requestId lets the panel match this to the
+// right click even if its connection to this worker goes stale meanwhile (a
+// real possibility across a worker restart) — same reasoning as before, just
+// with less work happening on this side of it.
 function announceManualResult(requestId, payload) {
   const tagged = { ...payload, requestId };
   broadcast({ type: "MANUAL_RESULT", requestId, payload: tagged });
   return tagged;
 }
 
-// migrateLegacySettings/selectedProfiles/checkExisting are all meant to be
-// quick (local storage reads and a 10s-bounded fetch each) — but every one of
-// them, underneath, depends on this worker's own chrome.* APIs answering at
-// all. If Chrome tears this service worker down mid-await (idling out, or a
-// restart), nothing above ever rejects: the call just never resolves, and
-// without this, generateManual() hangs forever with no way to recover except
-// reloading the whole extension. This races each stage against a timeout of
-// its own so a stalled worker fails loud, in seconds, instead of silently.
-const MANUAL_STAGE_TIMEOUT_MS = 20000;
-
-function withStageTimeout(promise, ms, label) {
-  let timer;
-  const timeout = new Promise((_, reject) => {
-    timer = setTimeout(
-      () => reject(new Error(`${label} took too long (over ${Math.round(ms / 1000)}s) — the browser extension may have gone idle. Try again, or wake the extension's own window first.`)),
-      ms
-    );
-  });
-  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
-}
-
 async function generateManual(input, requestId) {
   const company = String(input?.company || "").trim();
   const title = String(input?.title || "").trim();
-  const url = String(input?.url || "").trim();
   const description = String(input?.description || "").trim();
-
   if (!company || !title || !description) {
     return { ok: false, error: "company, job title and job description are all required" };
   }
-  if (manualBusy) return { ok: false, error: "the last one is still being written" };
-
-  manualBusy = true;
-  holdAwake();
-  try {
-    await withStageTimeout(migrateLegacySettings(), MANUAL_STAGE_TIMEOUT_MS, "Checking saved settings");
-    const selection = await withStageTimeout(selectedProfiles(), MANUAL_STAGE_TIMEOUT_MS, "Loading linked profiles");
-    if (!selection.ok) return announceManualResult(requestId, { ok: false, error: selection.error });
-
-    // Asked before the model is, so a posting a profile's tab already holds
-    // costs that profile no API call. A check that fails fails open, as on
-    // the feed: the job goes ahead and the error is reported beside the result.
-    const job = { href: url, company, title };
-    const check = await withStageTimeout(checkExisting(job, undefined, selection.profiles), MANUAL_STAGE_TIMEOUT_MS, "Checking whether the collector already has this job");
-    if (!check.pending.length) {
-      return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
-    }
-
-    const detail = {
-      ok: true,
-      descriptionFound: true,
-      descriptionText: description,
-      descriptionHtml: manualDescriptionHtml(description)
-    };
-
-    // One profile at a time, as the queue does. Same rule as the queue too:
-    // nothing is sent for a profile unless its resume built, so a failed
-    // generation leaves that tab untouched rather than storing a job with no
-    // documents against it. Deliberately not counted into the queue's tally:
-    // that strip reports what the feed run did, and a hand-typed job is not
-    // part of one.
-    const results = [];
-    for (const profile of check.pending) {
-      const tell = (stage) => broadcast({ type: "MANUAL_STATUS", stage, profile: profile.name });
-      tell("generating");
-      // Both calls below have their own internal bounds already (completeChat's
-      // CHAT_GENERATE_TIMEOUT_MS, postJson's SAVE_TIMEOUT_MS) — these outer
-      // ones are a second line of defense against the same MV3 stall this
-      // whole function is already guarding against above: a generous enough
-      // margin to never cut off a real answer, but still bounded, so one
-      // profile stalling can't freeze the panel on "saving…" forever and can't
-      // take the rest of the batch down with it either.
-      let resume;
-      try {
-        resume = await withStageTimeout(generateResume(profile, detail, undefined, tell), CHAT_GENERATE_TIMEOUT_MS + 60000, `${profile.name}: writing the resume`);
-      } catch (err) {
-        resume = { ok: false, error: err?.message || String(err) };
-      }
-      const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
-      if (resume.ok) {
-        tell("saving");
-        try {
-          result.save = await withStageTimeout(saveJob(job, detail, resume, undefined, profile.name), 20000, `${profile.name}: sending the resume to localhost:4500`);
-        } catch (err) {
-          result.save = { ok: false, error: err?.message || String(err) };
-        }
-      }
-      results.push(result);
-    }
-
-    return announceManualResult(requestId, {
-      ok: true,
-      duplicate: false,
-      results,
-      existingOn: check.existing,
-      checkError: check.error
-    });
-  } catch (err) {
-    // A stage timeout (or any other unexpected throw) lands here instead of
-    // leaving the panel's "Checking…" status up forever with no way out.
-    return announceManualResult(requestId, { ok: false, error: err?.message || String(err) });
-  } finally {
-    manualBusy = false;
-    releaseAwake();
-  }
+  const reply = await trackedAppRequest({ type: "GENERATE_MANUAL", job: input });
+  if (reply.stopped) return { ok: false, stopped: true };
+  return announceManualResult(requestId, reply);
 }
 
 // ---------------------------------------------------------------------------
@@ -4363,7 +4473,8 @@ async function preflight(options = {}) {
   // already knows the browser-profile → bid-profile link and the ChatGPT
   // settings, so there is nothing left for this extension to look up or
   // match on its own behalf. This only asks and shows what comes back.
-  const appChecks = await sendAppRequest({ type: "PREFLIGHT_CHECKLIST" });
+  const appChecks = await trackedAppRequest({ type: "PREFLIGHT_CHECKLIST" });
+  if (appChecks?.stopped) return { ready: false, checks, stopped: true };
   if (Array.isArray(appChecks)) {
     for (const c of appChecks) add(c.id, c.label, c.state, c.detail);
   } else {
@@ -4390,8 +4501,10 @@ async function handle(msg) {
       if (verifyPause) await focusTab(verifyPause.tabId);
       return { ok: true, pause: verifyPause };
 
-    case "PREFLIGHT":
-      return { ok: true, ...(await preflight(msg.options)) };
+    case "PREFLIGHT": {
+      const result = await preflight(msg.options);
+      return result.stopped ? { ok: false, stopped: true } : { ok: true, ...result };
+    }
 
     // Opening the URL and starting the stream are one action, so the panel
     // only has to say "start".
@@ -4491,6 +4604,34 @@ async function handle(msg) {
 
       queueStatus({ stopped: true });
       return { ok: true, stoppedFeed, pending: queue.length };
+    }
+
+    // Everything STOP does, plus the one kind of "stuck" STOP was never able
+    // to reach: a preflight check or a Manual Generate waiting on the app
+    // (and, through it, a real ChatGPT call or a slow collector) that never
+    // comes back. Those run outside the feed/queue STOP already covers, so
+    // they needed their own abort path (see trackedAppRequest above) and
+    // their own way to tell the app to actually stop the work, not just give
+    // up on waiting for it.
+    case "FORCE_STOP": {
+      visitEnabled = false;
+      building = false;
+      abortRun();
+
+      const stopped = await Promise.all(
+        (await feedTabIds()).map((id) =>
+          chrome.tabs.sendMessage(id, { type: "STOP_STREAM" }).then(() => true, () => false)
+        )
+      );
+      queueStatus({ stopped: true });
+
+      abortInFlightAppRequests();
+      // Fire-and-forget: this only tells the app to drop whatever it was
+      // doing for this browser profile (see main.js's STOP_GENERATE case) —
+      // the panel has already moved on by the time this settles.
+      sendAppRequest({ type: "STOP_GENERATE" }).catch(() => {});
+
+      return { ok: true, stoppedFeed: stopped.some(Boolean), pending: queue.length };
     }
 
     case "SET_VISIT":
@@ -4607,11 +4748,24 @@ async function handle(msg) {
       saveEnabled = !!msg.enabled;
       return { ok: true, saveEnabled };
 
-    // Manual mode's Generate. Runs the generate-and-save pass on typed input
+    // Manual mode's Generate. Forwards to the app (see generateManual above)
     // and answers with both outcomes; it never throws, so the panel always has
     // something to report against the job.
     case "GENERATE_MANUAL":
       return generateManual(msg.job, msg.requestId);
+
+    // The one piece of a Manual (or feed) generate that genuinely has to run
+    // here: typing a prompt into a real ChatGPT browser tab and reading the
+    // answer back. The app calls this when a profile's ChatGPT method is
+    // "auto" (no API key) — see bid-profiles.js's completeChat. askChatGptTab
+    // itself is unchanged; this is just the message wiring for it.
+    case "CHATGPT_TAB_RUN":
+      return askChatGptTab(msg.prompt, {
+        sessionMode: msg.sessionMode,
+        modelLabel: msg.modelLabel,
+        timeoutMs: msg.timeoutMs,
+        batch: msg.batch
+      });
 
     // Manual's Catch Job, for a profile reached through the connector
     // extension — the same read desktop-app/src/mcp-browser.js's catchJob()

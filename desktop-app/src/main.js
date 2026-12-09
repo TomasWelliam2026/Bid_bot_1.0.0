@@ -501,8 +501,16 @@ const engines = new Map();
 // running orphaned in the background with nothing to cancel it. This is that
 // cancellation.
 const pendingGenerateChat = new Map();
+// A separate map, not reused from pendingGenerateChat above: the feed's own
+// generateResume() sends its own RESOLVE_WRITER appRequest for the same
+// installId while a Manual Generate for that same profile can independently
+// be in flight (Manual has always been usable while a feed run streams) —
+// sharing one map would let either one clobber the other's controller, so
+// Stop (and GENERATE_MANUAL's single-flight guard) need their own.
+const pendingManualGenerate = new Map();
 function stopGenerateChatFor(installId) {
   pendingGenerateChat.get(installId)?.abort();
+  pendingManualGenerate.get(installId)?.abort();
 }
 
 function wireEngine(eng) {
@@ -1133,6 +1141,42 @@ app.whenReady().then(async () => {
           }
           case "PREFLIGHT_CHECKLIST":
             return bidProfiles.checklistFor(eng, linkedProfileId);
+          case "GENERATE_MANUAL": {
+            // One at a time per browser profile, same rule as the old
+            // extension-side manualBusy flag — just scoped per installId
+            // instead of globally, since this app can have several real
+            // browser profiles each with their own Manual Generate in flight.
+            // Its own map (pendingManualGenerate), not pendingGenerateChat:
+            // the feed's own RESOLVE_WRITER calls use that one for the same
+            // installId, and Manual has always been usable concurrently with
+            // a feed run — sharing one map would have the two clobber each
+            // other's controller.
+            if (pendingManualGenerate.has(installId)) {
+              return { ok: false, error: "the last one is still being written" };
+            }
+            const controller = new AbortController();
+            pendingManualGenerate.set(installId, controller);
+            sendToWindow("rt:profileMessage", { profileId: key, message: { type: "MANUAL_STATUS", stage: "generating" } });
+            return bidProfiles
+              .generateManual(eng, msg.payload.job, linkedProfileId, controller.signal)
+              .finally(() => {
+                if (pendingManualGenerate.get(installId) === controller) pendingManualGenerate.delete(installId);
+                // Otherwise the multi-profile panel's log line is left on
+                // whatever stage this run last reached ("saving (...)")
+                // forever — there is no later message to overwrite it with,
+                // since a Manual run only ever reports its stages up to here.
+                sendToWindow("rt:profileMessage", { profileId: key, message: { type: "MANUAL_IDLE" } });
+              });
+          }
+          // The extension's own Force Stop (background.js's FORCE_STOP case)
+          // reaches here: aborting its side of the wait already lets
+          // sendAppRequest settle, but that leaves whatever this app was
+          // actually doing (a real ChatGPT call, a collector request)
+          // running to completion anyway — this is what actually stops it,
+          // the same way switching away from a linked profile already does.
+          case "STOP_GENERATE":
+            stopGenerateChatFor(installId);
+            return { ok: true };
           default:
             return { ok: false, error: `unknown app request: ${msg.payload?.type}` };
         }
@@ -1378,8 +1422,101 @@ app.whenReady().then(async () => {
   // collector's bid profiles, a browser-profile link, Octo's folders) rather
   // than anything a splash step could get stuck forever waiting on a person
   // to type in (an API key, say) — none of those are asked for here.
-  const STARTUP_STEPS = 4;
+  const STARTUP_STEPS = 6;
   const sendStartupProgress = (step, label) => win?.webContents.send("app:loadProgress", { step, total: STARTUP_STEPS, label });
+
+  // Ext-mode profile picked in the bar can still be mid-handshake right after
+  // launch, or right after being picked (see the identical wait in rt:send,
+  // above) — give it a bounded window so the splash's own "ready" means
+  // actually connected, not "about to be". A CDP profile, or nothing picked
+  // yet, has nothing to wait for. onStuck, when given, is called every tick
+  // once waiting is taking a while — the profile-switch gate uses it to keep
+  // its splash on screen with an alert rather than silently timing out.
+  async function waitForExtensionConnection(timeoutMs = 8000, onStuck) {
+    if (!parseProfileKey(currentEngine().id).choiceId.startsWith("ext:")) return true;
+    const until = Date.now() + timeoutMs;
+    const stuckAfter = Date.now() + 2500;
+    while (Date.now() < until && currentEngine().browser.state !== "connected") {
+      if (onStuck && Date.now() > stuckAfter) onStuck();
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    return currentEngine().browser.state === "connected";
+  }
+
+  // The same round trip Test Connection makes, run once on startup with
+  // whatever the picked profile's own storage already has saved — nothing a
+  // person has to type in first, so this never waits on one. No saved key,
+  // or no connection to ask over, means there's nothing to test; either way
+  // this never blocks the splash past its own bound.
+  async function testChatGptOnStartup() {
+    const eng = currentEngine();
+    if (eng.browser.state !== "connected") return;
+    try {
+      const { profile = {} } = await eng.api.chrome.storage.local.get("profile");
+      const apiKey = String(profile.apiKey || "").trim();
+      const model = String(profile.model || "").trim();
+      if (!apiKey || !model) return;
+      await Promise.race([
+        eng.api.fromPanel({ type: "TEST_CONNECTION", method: "api", apiKey, model }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 10000))
+      ]);
+    } catch (err) {
+      console.warn("[startup] ChatGPT test:", err?.message || err);
+    }
+  }
+  // What "ready to run" means: the three things a person sets up in the
+  // bar's own icons (User Settings, ChatGPT Settings, the link to a bid
+  // profile), read from wherever each already lives rather than asked for
+  // fresh here — the picked profile's own storage, or the app's own
+  // settings. Octo Browser isn't included: it's only needed by someone who
+  // picks Octo as their browser, not by every profile.
+  async function computeSettingsReadiness() {
+    const eng = currentEngine();
+    let profile = {};
+    if (eng.browser.state === "connected") {
+      try {
+        ({ profile = {} } = await eng.api.chrome.storage.local.get("profile"));
+      } catch {
+        /* nothing read — reported as incomplete below, same as if it were empty */
+      }
+    }
+    const country = String(profile.country || "").trim();
+    const role = String(profile.role || "").trim();
+    const userOk = !!(country && role);
+    const method = profile.aiMethod || "api";
+    const gptOk =
+      method === "auto"
+        ? !!String(profile.chatgptModel || "").trim()
+        : !!(String(profile.apiKey || "").trim() && String(profile.model || "").trim());
+    const linked = !!settings.profileLinks?.[eng.id];
+    const extOk = eng.browser.state === "connected";
+    return [
+      {
+        key: "extension",
+        label: "Browser extension",
+        ok: extOk,
+        detail: extOk ? "Connected" : "Not connected yet — pick this profile again, or Connect in the bar"
+      },
+      {
+        key: "user",
+        label: "User Settings",
+        ok: userOk,
+        detail: userOk ? `${country} · ${role}` : "Country and role aren't set yet"
+      },
+      {
+        key: "gpt",
+        label: "ChatGPT Settings",
+        ok: gptOk,
+        detail: gptOk ? "Connected" : method === "auto" ? "ChatGPT's model name isn't set yet" : "API key or model isn't set yet"
+      },
+      {
+        key: "link",
+        label: "Browser profile link",
+        ok: linked,
+        detail: linked ? "Linked to a bid profile" : "This browser profile isn't linked to a bid profile yet"
+      }
+    ];
+  }
   // The one place the panel's Octo Settings button should ever have to show
   // a spinner is the first time it is ever opened, before this has run even
   // once — every other open reads whatever this last pushed, live, so
@@ -1398,6 +1535,12 @@ app.whenReady().then(async () => {
     sendStartupProgress(3, "Linking browser profiles…");
     await refreshOctoFoldersAndPush().then(pushChoices);
     sendStartupProgress(4, "Checking Octo Browser folders…");
+    await waitForExtensionConnection();
+    sendStartupProgress(5, "Connecting to the browser extension…");
+    await testChatGptOnStartup();
+    sendStartupProgress(6, "Testing the ChatGPT connection…");
+    const readinessItems = await computeSettingsReadiness();
+    win?.webContents.send("app:readiness", { items: readinessItems, ready: readinessItems.every((i) => i.ok) });
     return {
       note: importNote,
       choices: browserChoices(),
@@ -1405,6 +1548,31 @@ app.whenReady().then(async () => {
       alwaysOnTop: settings.alwaysOnTop !== false,
       ...currentEngine().browser.status()
     };
+  });
+
+  // The same gate app:state runs at launch (connect, then one automated
+  // ChatGPT test, then the same settings checklist), run again for whichever
+  // profile the bar just picked (see preload.js's pick()). Its own progress
+  // channel is a separate pair (app:profileLoadProgress/app:profileReadiness)
+  // so this never collides with a startup splash that might still be
+  // finishing. Unlike startup, the extension wait here is long and reports
+  // back every few seconds while it's still going — a profile just clicked
+  // in the bar is the one thing on screen the person is actually waiting on,
+  // so it's worth more patience (and more visible waiting) than a silent
+  // background scan is at launch.
+  const PROFILE_CHECK_STEPS = 2;
+  ipcMain.handle("app:checkProfileReadiness", async () => {
+    const send = (step, label, stuck) =>
+      win?.webContents.send("app:profileLoadProgress", { step, total: PROFILE_CHECK_STEPS, label, stuck });
+    send(0, "Connecting to the browser extension…");
+    const connected = await waitForExtensionConnection(45000, () =>
+      send(0, "Still waiting for the browser extension to connect…", true)
+    );
+    send(1, "Testing the ChatGPT connection…");
+    if (connected) await testChatGptOnStartup();
+    send(2, "Ready.");
+    const items = await computeSettingsReadiness();
+    win?.webContents.send("app:profileReadiness", { items, ready: items.every((i) => i.ok) });
   });
 
   // The browser, as the panel's checks before a run see it: connected, or
