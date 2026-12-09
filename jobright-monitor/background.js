@@ -683,7 +683,15 @@ const DETAIL_LOAD_TIMEOUT = 25000;
 // Note the manifest grants "http://localhost/*", not ".../localhost:4500/*" —
 // Chrome match patterns cannot carry a port, and the portless form covers
 // every port on that host.
-const API_BASE = "http://localhost:4500";
+//
+// EDIT BEFORE DEPLOYING TO THE VPS: when this extension runs away from the
+// collector's own machine, point API_BASE at the tunnel URL that reaches it
+// (manifest.json's host_permissions already allows *.trycloudflare.com) and
+// set API_KEY to the collector's own API_KEY -- every request below is
+// refused with 401 otherwise, once the collector has one set.
+const API_BASE = "https://geographical-titten-phpbb-lowest.trycloudflare.com";
+const API_KEY = "ebd0ddee62067222c8fd0b8159248c11b5cef60624e25acd";
+const COLLECTOR_HEADERS = API_KEY ? { "x-api-key": API_KEY } : {};
 const CHECK_ENDPOINT = `${API_BASE}/get-item`;
 const SAVE_ENDPOINT = `${API_BASE}/save-data`;
 const USERS_ENDPOINT = `${API_BASE}/api/users`;
@@ -1691,7 +1699,7 @@ async function postJson(url, body, signal) {
 
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
     body: JSON.stringify(body),
     signal: abort
   });
@@ -1764,7 +1772,7 @@ const matchKey = (s) => String(s ?? "").trim().toLowerCase();
 //   resume: { prompt, masterResume, masterResumeMode, style } }.
 async function listProfiles() {
   try {
-    const res = await fetch(USERS_ENDPOINT, { signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(USERS_ENDPOINT, { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const data = await res.json();
     const profiles = (data?.users || []).filter((u) => String(u?.name || "").trim());
@@ -4043,7 +4051,7 @@ async function clearRecruiters(profileId) {
 // The addresses the database holds a sent email for, from these profiles.
 async function sentAddresses(profiles) {
   try {
-    const res = await fetch(RECRUITER_SENDS_ENDPOINT, { signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(RECRUITER_SENDS_ENDPOINT, { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     const data = await res.json().catch(() => null);
     if (!res.ok || !Array.isArray(data?.sends)) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const ids = new Set(profiles.map((p) => String(p.id)));
@@ -4066,7 +4074,7 @@ async function saveRecruiterSend(send) {
       if (error) throw new Error(error);
       const res = await fetch(RECRUITER_SENDS_ENDPOINT, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
         body: JSON.stringify(record),
         signal: AbortSignal.timeout(SAVE_TIMEOUT_MS)
       });

@@ -29,7 +29,12 @@ const fs = require("fs/promises");
 const path = require("path");
 const { app } = require("electron");
 
-const COLLECTOR_BASE = "http://localhost:4500";
+// The backend may now be a tunnel URL on another machine (the VPS running
+// this app talks to the collector back on the home PC), not localhost — set
+// both via env vars before starting the app. COLLECTOR_API_KEY must match
+// the collector's own API_KEY once that is set, or every call here gets 401.
+const COLLECTOR_BASE = process.env.COLLECTOR_BASE || "http://localhost:4500";
+const COLLECTOR_API_KEY = process.env.COLLECTOR_API_KEY || "";
 const USERS_ENDPOINT = `${COLLECTOR_BASE}/api/users`;
 const CHECK_ENDPOINT = `${COLLECTOR_BASE}/get-item`;
 const SAVE_ENDPOINT = `${COLLECTOR_BASE}/save-data`;
@@ -47,6 +52,8 @@ const JOBRIGHT_MONITOR_ROOT = app.isPackaged
   ? path.join(process.resourcesPath, "extension")
   : path.join(__dirname, "..", "..", "jobright-monitor");
 
+const collectorHeaders = () => (COLLECTOR_API_KEY ? { "x-api-key": COLLECTOR_API_KEY } : {});
+
 function describeFetchError(err, url) {
   return err?.name === "TimeoutError" || err?.name === "AbortError"
     ? `no response in ${FETCH_TIMEOUT_MS / 1000}s`
@@ -56,7 +63,7 @@ function describeFetchError(err, url) {
 // The same dashboard records background.js used to fetch itself.
 async function listProfiles() {
   try {
-    const res = await fetch(USERS_ENDPOINT, { signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
+    const res = await fetch(USERS_ENDPOINT, { headers: collectorHeaders(), signal: AbortSignal.timeout(FETCH_TIMEOUT_MS) });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const data = await res.json();
     const profiles = (data?.users || []).filter((u) => String(u?.name || "").trim());

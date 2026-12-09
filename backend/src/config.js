@@ -50,6 +50,15 @@ export const config = {
   bodyLimit: process.env.BODY_LIMIT || '25mb',
 
   corsOrigin: process.env.CORS_ORIGIN || '*',
+
+  /**
+   * Shared secret the caller must send as `x-api-key`. Unset (the default for
+   * a purely local setup) leaves every route open, matching today's
+   * behaviour; set it once this server is reachable from outside this
+   * machine (e.g. through a tunnel), since nothing else here checks who is
+   * calling.
+   */
+  apiKey: process.env.API_KEY || '',
 };
 
 export const corsOrigins =

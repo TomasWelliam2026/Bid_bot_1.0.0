@@ -14,6 +14,20 @@ const app = express();
 app.use(cors({ origin: corsOrigins }));
 app.use(express.json({ limit: config.bodyLimit }));
 
+// Health check stays open (nothing sensitive in it) so a tunnel or load
+// balancer can probe this server without the key. Everything else requires
+// `x-api-key` once config.apiKey is set -- see config.js.
+app.use((req, res, next) => {
+  if (!config.apiKey || req.path === '/api/health') return next();
+  // EventSource (used by /api/stream) cannot set a header, so it is allowed
+  // to pass the key on the URL instead.
+  const key = req.get('x-api-key') || req.query.api_key;
+  if (key !== config.apiKey) {
+    return res.status(401).json({ ok: false, error: 'missing or invalid x-api-key' });
+  }
+  next();
+});
+
 /* --- live updates ----------------------------------------------------------
    Server-Sent Events: the table is append-mostly and the browser reconnects on
    its own, so a socket library would be more machinery than the job needs. */
