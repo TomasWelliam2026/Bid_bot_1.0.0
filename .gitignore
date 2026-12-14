@@ -16,3 +16,4 @@ desktop-app/app-stderr.log
 
 # Secrets
 backend/.env
+frontend/.env.local
