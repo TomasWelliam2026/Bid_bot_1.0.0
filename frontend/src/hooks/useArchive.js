@@ -42,6 +42,12 @@ function apiOrigin() {
 
 export const API = import.meta.env.VITE_API_URL || apiOrigin();
 
+// Sent as `x-api-key` on every plain request, and as `?api_key=` on the one
+// request that can't set a header (EventSource, below) -- matches the two
+// forms server.js itself accepts. Unset (the common case: a trusted LAN
+// with no API_KEY configured) sends neither, same as before this existed.
+export const API_KEY = import.meta.env.VITE_API_KEY || '';
+
 const EMPTY = {
   dataRoot: '',
   counts: { total: 0 },
@@ -71,7 +77,7 @@ async function request(method, path, body) {
   try {
     const response = await fetch(`${API}${path}`, {
       method,
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', ...(API_KEY ? { 'x-api-key': API_KEY } : {}) },
       body: method === 'GET' ? undefined : JSON.stringify(body || {}),
     });
     const data = await response.json().catch(() => ({}));
@@ -97,7 +103,7 @@ export function useArchive() {
   const [connected, setConnected] = useState(false);
 
   useEffect(() => {
-    const stream = new EventSource(`${API}/api/stream`);
+    const stream = new EventSource(`${API}/api/stream${API_KEY ? `?api_key=${encodeURIComponent(API_KEY)}` : ''}`);
 
     stream.addEventListener('snapshot', (event) => {
       setState({ ...EMPTY, ...JSON.parse(event.data) });

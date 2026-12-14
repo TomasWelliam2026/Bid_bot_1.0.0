@@ -10,13 +10,6 @@
  *                    otherwise beats the built-in [hidden] rule
  */
 
-/* A button whose click needs the picked profile's browser extension
-   connected, greyed out while it isn't (title attr carries the why). */
-.ext-offline {
-  opacity: 0.5;
-  cursor: not-allowed;
-}
-
 /* ==========================================================================
    Tokens
    ========================================================================== */
@@ -546,12 +539,6 @@ header {
 .mode-body[hidden] { display: none; }
 
 #auto-controls[hidden] { display: none; }
-
-/* API / Auto switch atop ChatGPT Settings — the same segmented control as
-   Auto/Manual above, just reused for a second, unrelated choice. */
-#gptMethodSwitch { margin-bottom: 10px; }
-#gptApiFields[hidden],
-#gptAutoFields[hidden] { display: none; }
 
 /* The notes and the answer box under the manual form, which are the same
    elements the feed puts on a row. */
@@ -1365,9 +1352,3 @@ a.job-title:hover { color: var(--accent); text-decoration: underline; }
 /* Unlike the other .controls rows, this button sits beside its own result
    rather than a second button — sized to its label instead of stretching,
    so the reply has room to sit at its right on the same line. */
-.test-actions { margin-top: 6px; align-items: center; }
-.test-actions button { flex: none; }
-.test-actions .hint { margin: 0; }
-/* The status text takes whatever room the two icon buttons leave, rather
-   than each on a line of its own. */
-.test-status-col { flex: 1 1 auto; min-width: 0; }

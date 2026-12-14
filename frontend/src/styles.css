@@ -659,6 +659,17 @@ tr.row-picked td { background: color-mix(in srgb, var(--accent) 10%, transparent
 }
 .field input:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
 .field input::placeholder { color: var(--muted); }
+.field select {
+  padding: 7px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text);
+  font: inherit;
+  font-size: 13px;
+}
+.field select:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+
 
 /* Icon alone: the word it used to carry is the column heading now, and the
    state is the glyph -- ⇪ to send, ✓ sent, … sending. All three are one

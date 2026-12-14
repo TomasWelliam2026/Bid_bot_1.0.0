@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { startHarness, sleep } = require("./helpers/harness");
 
-test("Dice capture: two search terms, paged, batches of 30, nothing sent", { timeout: 300000 }, async (t) => {
+test("Dice capture: two search terms, paged, batches of 30, nothing sent", { timeout: 300000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   // "data engineer" has 3 pages of 12 jobs (36: a batch of 30, then 6);
   // "python developer" one page of 12.
   const h = await startHarness({

@@ -2,28 +2,63 @@
 // and persists everything the panel streams so the panel can be reopened
 // without losing the list.
 
-// Wires this installed copy up to the Bid Bot desktop app over a WebSocket
-// (see bridge.js) — must come before chrome.runtime.onMessage.addListener and
-// broadcast() below are ever used, since it wraps both.
-import { sendAppRequest } from "./bridge.js";
+// The desktop app's own local socket (bridge.js) is gone — every browser
+// profile talks to the backend server only now (see server-link.js).
+// GENERATE_MANUAL and PREFLIGHT_CHECKLIST used to be relayed to the desktop
+// app over that socket, which did the duplicate check / resume build / save
+// (and, for preflight, the collector/profile/ChatGPT checks) itself. Both now
+// run right here instead, the same way the feed's own generate-and-save
+// already does (generateResume/checkExisting/saveJob below) — there is no
+// socket left to relay them over, and nothing about that orchestration ever
+// needed the app specifically, now that GENERATE_CONTENT's own key/prompt
+// resolution lives on the backend (see server-link.js, sendServerRequest).
+// A second, independent socket straight to the backend server (see
+// server-link.js) — GENERATE_CONTENT and the ChatGPT API key live only
+// there.
+import { sendAppRequest as sendServerRequest, sendServerBroadcast } from "./server-link.js";
 
-// Force Stop needs to cancel an appRequest round trip that is waiting on the
-// app — a slow collector, a stuck ChatGPT tab, a preflight check that never
-// comes back — which plain Stop can't reach (Stop only ever touched the feed
-// tab and the visit queue). Every call the panel should be able to cut off
-// mid-flight goes through this instead of sendAppRequest directly, so
-// abortInFlightAppRequests() below can reach all of them at once.
-const inFlightAppRequests = new Set();
+// MV3 kills an idle service worker ~30s after its last event — an open
+// WebSocket by itself does not count as activity, so server-link.js's
+// connection would silently die (and, with Chrome in no hurry to relaunch
+// the worker, stay dead) the moment nothing else was happening. This repeating
+// alarm is the fix: Chrome wakes the worker to fire it even after it was
+// killed, and server-link.js's own onAlarm listener (named "bidbot-keepalive",
+// to match) reconnects right there if the socket isn't open. Previously this
+// alarm was created by bridge.js, which owned the connection to the desktop
+// app's own local socket — now that bridge.js is gone, nothing created it at
+// all, so server-link.js's listener for it never fired and the connection
+// simply never came back once the worker went idle. chrome.alarms enforces a
+// 1-minute floor on a repeating alarm, so the gap is never more than ~1
+// minute of actually being unreachable.
+chrome.alarms.create("bidbot-keepalive", { periodInMinutes: 1 });
 
-function trackedAppRequest(payload) {
+// bridge-setup.js opens a port of this same name from the side panel, meant
+// to hold the worker alive continuously for as long as the panel is open
+// (tighter than the alarm's 1-minute floor above). A Port with nobody
+// accepting it on this end is dropped by Chrome almost immediately, so
+// without this listener that port did nothing — the panel being open never
+// actually prevented the idle kill. No message ever flows over it; its mere
+// connected state is the whole point.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "bidbot-keepalive") return;
+});
+
+// Force Stop needs to cancel a Manual Generate run in flight — a slow
+// collector, a stuck ChatGPT tab — which plain Stop can't reach (Stop only
+// ever touched the feed tab and the visit queue). Every cancellable call
+// goes through trackedSignal() so abortInFlightRequests() below can reach
+// all of them at once.
+const inFlightRequests = new Set();
+
+function trackedSignal() {
   const controller = new AbortController();
-  inFlightAppRequests.add(controller);
-  return sendAppRequest(payload, { signal: controller.signal }).finally(() => inFlightAppRequests.delete(controller));
+  inFlightRequests.add(controller);
+  return { signal: controller.signal, done: () => inFlightRequests.delete(controller) };
 }
 
-function abortInFlightAppRequests() {
-  for (const controller of inFlightAppRequests) controller.abort();
-  inFlightAppRequests.clear();
+function abortInFlightRequests() {
+  for (const controller of inFlightRequests) controller.abort();
+  inFlightRequests.clear();
 }
 
 const ORIGINS = ["https://jobright.ai", "https://www.jobright.ai"];
@@ -51,7 +86,12 @@ const SOURCES = {
   glassdoor: {
     name: "Glassdoor",
     searched: true,
-    patterns: ["https://www.glassdoor.com/Job/*"],
+    // glassdoor.com can land a search on a country-TLD site instead
+    // (confirmed: Romania's own real search resolves on glassdoor.ca, not
+    // glassdoor.com) -- without that domain here too, the page loads but
+    // this board's own content script never runs on it, so the search looks
+    // like it did nothing.
+    patterns: ["https://www.glassdoor.com/Job/*", "https://www.glassdoor.ca/Job/*"],
     script: "content-glassdoor.js",
     searchUrl: (search) => glassdoorSearchUrl(search),
     // Two-pane layout: clicking a card fills the right-hand pane in place, so
@@ -684,17 +724,32 @@ const DETAIL_LOAD_TIMEOUT = 25000;
 // Chrome match patterns cannot carry a port, and the portless form covers
 // every port on that host.
 //
-// EDIT BEFORE DEPLOYING TO THE VPS: when this extension runs away from the
-// collector's own machine, point API_BASE at the tunnel URL that reaches it
-// (manifest.json's host_permissions already allows *.trycloudflare.com) and
-// set API_KEY to the collector's own API_KEY -- every request below is
-// refused with 401 otherwise, once the collector has one set.
-const API_BASE = "https://geographical-titten-phpbb-lowest.trycloudflare.com";
+// The backend's own URL -- the same "Backend URL" field server-link.js's
+// socket connects to (chrome.storage.local's serverLinkUrl, set from the
+// side panel's Connector bar), so these plain REST calls follow wherever
+// that's pointed (the collector's own machine, or a tunnel URL, once
+// deployed) instead of a value hand-edited into this file. Defaults to the
+// collector's own machine until a Backend URL is set.
+let apiBase = "http://localhost:4500";
+chrome.storage.local.get("serverLinkUrl").then(({ serverLinkUrl }) => {
+  if (serverLinkUrl) apiBase = serverLinkUrl.replace(/\/+$/, "");
+});
+// Optional: the CDP-sandbox engine's chrome.* shim (desktop-app/src/chrome-api.js,
+// used by this app's non-extension profiles) does not implement
+// storage.onChanged -- there, apiBase just stays at whatever the one-time
+// get() above read. A real installed extension always has it.
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === "local" && "serverLinkUrl" in changes) {
+    apiBase = (changes.serverLinkUrl.newValue || "http://localhost:4500").replace(/\/+$/, "");
+  }
+});
+// Set once the collector has its own API_KEY -- every request below is
+// refused with 401 otherwise.
 const API_KEY = "ebd0ddee62067222c8fd0b8159248c11b5cef60624e25acd";
 const COLLECTOR_HEADERS = API_KEY ? { "x-api-key": API_KEY } : {};
-const CHECK_ENDPOINT = `${API_BASE}/get-item`;
-const SAVE_ENDPOINT = `${API_BASE}/save-data`;
-const USERS_ENDPOINT = `${API_BASE}/api/users`;
+const checkEndpoint = () => `${apiBase}/get-item`;
+const saveEndpoint = () => `${apiBase}/save-data`;
+const usersEndpoint = () => `${apiBase}/api/users`;
 const SAVE_TIMEOUT_MS = 10000;
 
 const queue = [];
@@ -1175,12 +1230,21 @@ const INDEED_JOB_TYPES = new Set(["fulltime", "parttime", "contract", "internshi
 // Indeed's attribute key for remote jobs.
 const INDEED_REMOTE = "DSQF7";
 
-// What the panel asked to search for, with anything unusable dropped.
+// What the panel asked to search for, with anything unusable dropped. Shared
+// by every searched board (Dice/Glassdoor/ZipRecruiter/Himalayas/Indeed), not
+// just Indeed, despite the name -- country used to be clamped against
+// INDEED_COUNTRIES here regardless of which board was actually running, so
+// picking Romania (an INDEED_COUNTRIES entry Indeed itself doesn't have) for
+// a Glassdoor search was silently rewritten to "US" before glassdoorSearchUrl
+// ever saw it: "set to Romania in the bot app, but the filter wasn't
+// applied." Each board's own searchUrl already validates/falls back on its
+// own supported list (indeedSearchUrl's below included) -- this only needs
+// to keep the value a short, safe token.
 function indeedSearchOf(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
   return {
     role: String(s.role || "").trim().slice(0, 200),
-    country: Object.hasOwn(INDEED_COUNTRIES, s.country) ? s.country : "US",
+    country: String(s.country || "US").trim().slice(0, 10).toUpperCase() || "US",
     location: String(s.location || "").trim().slice(0, 200),
     jobType: INDEED_JOB_TYPES.has(s.jobType) ? s.jobType : "",
     postedDays: Math.max(0, Math.min(30, Math.floor(Number(s.postedDays) || 0))),
@@ -1195,7 +1259,8 @@ function indeedSearchOf(raw) {
 // so this is the same search as typing into them and pressing Find jobs. fromage
 // the days since posting, and sc the remote and job-type filters together.
 function indeedSearchUrl(search) {
-  const url = new URL(`https://${INDEED_COUNTRIES[search.country]}.indeed.com/jobs`);
+  const sub = INDEED_COUNTRIES[search.country] || INDEED_COUNTRIES.US;
+  const url = new URL(`https://${sub}.indeed.com/jobs`);
   url.searchParams.set("q", search.role);
   if (search.location) url.searchParams.set("l", search.location);
   if (search.postedDays) url.searchParams.set("fromage", String(search.postedDays));
@@ -1265,15 +1330,57 @@ const GLASSDOOR_COUNTRIES = {
   SG: "singapore", JP: "japan", PH: "philippines", AE: "united-arab-emirates", ZA: "south-africa",
   NZ: "new-zealand", BR: "brazil", MX: "mexico"
 };
+// Glassdoor resolves these not by a plain path slug (the IL segment above)
+// but by a numeric location id, carried both inline (_IN{id}) and as its own
+// locId/locT query params -- confirmed against a real glassdoor.ca search
+// for Romania (locId=203, locT=N; "N" is Glassdoor's own type code for a
+// nation/country-level location, as opposed to a city or state). Without an
+// entry here, search.country silently fell back to GLASSDOOR_COUNTRIES.US
+// below -- a Romania search ran as a US search with nothing to say so.
+const GLASSDOOR_COUNTRY_IDS = {
+  RO: { slug: "romania", locId: 203, locT: "N" }
+};
+const glassdoorSlug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 function glassdoorSearchUrl(search) {
-  const location = GLASSDOOR_COUNTRIES[search.country] || GLASSDOOR_COUNTRIES.US;
-  const keyword = search.role.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const start = location.length + 1;
-  const url = new URL(
-    `https://www.glassdoor.com/Job/${location}-${keyword}-jobs-SRCH_IL.0,${location.length}_KO${start},${start + keyword.length}.htm`
-  );
+  const byId = GLASSDOOR_COUNTRY_IDS[search.country];
+  let url;
+  if (byId) {
+    // Confirmed live against glassdoor.com, twice over:
+    //  1. remoteWorkType=1 returns 0 results no matter the role for a byId
+    //     (locId/locT) country search -- it silently doesn't combine with
+    //     IN{locId}-style location search the way it does with a plain
+    //     location slug.
+    //  2. Folding "remote" into the keyword as one plain phrase ("remote
+    //     data engineer") avoids that zero, but matches far too loosely --
+    //     257 results for Romania, many not data-engineer roles at all
+    //     (Data Scientist, Java Backend Engineer...). Glassdoor's own
+    //     quoted, comma-separated multi-term syntax -- what the location
+    //     bar itself writes as "remote", "data engineer" -- is what
+    //     actually narrows it down (27 results, all genuinely matching):
+    //     each term quoted and slugified on its own, joined by %2C- (a
+    //     literal ,- between the closing and opening quote marks).
+    const terms = (search.remote ? ["remote", search.role] : [search.role]).map(glassdoorSlug).filter(Boolean);
+    const keyword = terms.length > 1 ? terms.map((t) => `%22${t}%22`).join("%2C-") : terms[0];
+    // Decoded character length of that keyword segment -- the KO range
+    // Glassdoor's own URL expects is in characters, not percent-encoding.
+    const keywordLen =
+      terms.length > 1 ? terms.reduce((n, t) => n + t.length + 2, 0) + (terms.length - 1) * 2 : terms[0].length;
+    const start = byId.slug.length + 1;
+    url = new URL(
+      `https://www.glassdoor.com/Job/${byId.slug}-${keyword}-jobs-SRCH_IL.0,${byId.slug.length}_IN${byId.locId}_KO${start},${start + keywordLen}.htm`
+    );
+    url.searchParams.set("locId", String(byId.locId));
+    url.searchParams.set("locT", byId.locT);
+  } else {
+    const keyword = glassdoorSlug(search.role);
+    const location = GLASSDOOR_COUNTRIES[search.country] || GLASSDOOR_COUNTRIES.US;
+    const start = location.length + 1;
+    url = new URL(
+      `https://www.glassdoor.com/Job/${location}-${keyword}-jobs-SRCH_IL.0,${location.length}_KO${start},${start + keyword.length}.htm`
+    );
+  }
   if (search.postedDays) url.searchParams.set("fromAge", String(search.postedDays));
-  if (search.remote) url.searchParams.set("remoteWorkType", "1");
+  if (search.remote && !byId) url.searchParams.set("remoteWorkType", "1");
   return url.href;
 }
 
@@ -1535,6 +1642,12 @@ function broadcast(message) {
   // Only the panel listens; it is closed most of the time, and "no receiving
   // end" is the expected outcome, not an error.
   chrome.runtime.sendMessage(message).catch(() => {});
+  // A bot app driving this profile through the server relay has no local
+  // chrome.runtime to hear the line above -- this is its only path to the
+  // same broadcast (see server-link.js's sendServerBroadcast and
+  // server.js's queueExtBroadcast). A no-op when not connected to the
+  // server at all.
+  sendServerBroadcast(message);
 }
 
 // The job the queue is working on and which step it is at, so the panel can
@@ -1736,7 +1849,7 @@ async function checkExisting(job, signal, profiles) {
   for (const profile of profiles) {
     try {
       const { res, data } = await postJson(
-        CHECK_ENDPOINT,
+        checkEndpoint(),
         // The same `user` saveJob sends, so the check looks on the tab the
         // save would land on.
         { company: job.company, job_title: job.title, user: profile.name },
@@ -1747,7 +1860,7 @@ async function checkExisting(job, signal, profiles) {
     } catch (err) {
       if (signal?.aborted) return { ok: false, stopped: true, pending: [], existing: [] };
       pending.push(profile);
-      errors.push(`${profile.name}: ${describeFetchError(err, CHECK_ENDPOINT)}`);
+      errors.push(`${profile.name}: ${describeFetchError(err, checkEndpoint())}`);
     }
   }
   return { ok: !errors.length, pending, existing, error: errors.join("; ") || undefined };
@@ -1772,24 +1885,24 @@ const matchKey = (s) => String(s ?? "").trim().toLowerCase();
 //   resume: { prompt, masterResume, masterResumeMode, style } }.
 async function listProfiles() {
   try {
-    const res = await fetch(USERS_ENDPOINT, { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(usersEndpoint(), { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const data = await res.json();
     const profiles = (data?.users || []).filter((u) => String(u?.name || "").trim());
     await migrateLegacyStyles(profiles);
     return { ok: true, profiles };
   } catch (err) {
-    return { ok: false, error: describeFetchError(err, USERS_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, usersEndpoint()) };
   }
 }
 
 // Saves a profile's own prompt, master resume or resume style to its tab.
 async function updateProfile(id, patch) {
-  const url = `${USERS_ENDPOINT}/${encodeURIComponent(id)}`;
+  const url = `${usersEndpoint()}/${encodeURIComponent(id)}`;
   try {
     const res = await fetch(url, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
       body: JSON.stringify(patch),
       signal: AbortSignal.timeout(SAVE_TIMEOUT_MS)
     });
@@ -3143,72 +3256,20 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
 // no CORS to satisfy.
 // ---------------------------------------------------------------------------
 
-// The ChatGPT side of generateResume — talking to OpenAI (or the user's own
-// ChatGPT tab) and sending the finished resume to the collector both happen
-// here, in the extension, which already has the description text and the
-// browser. Only *which* bid profile/prompt/style/key applies is still the
-// app's call (RESOLVE_WRITER, below) — see bid-profiles.js on the app side.
+// generateResume's actual ChatGPT call now happens on the server (see
+// ai.js) — the only thing still done here with api.openai.com directly is
+// Test Connection, below, checking a key the user is actively typing.
 const OPENAI_CHAT_ENDPOINT = "https://api.openai.com/v1/chat/completions";
-// Long enough to just not be a real limit — the point is to actually wait
-// for the answer, not cut it off at some fixed duration and call it done. A
-// reasoning model can legitimately take several minutes on a full resume;
-// this is only here so a connection that's genuinely gone (not just slow)
-// eventually gives up instead of hanging forever.
-const CHAT_GENERATE_TIMEOUT_MS = 10 * 60 * 1000;
 
-async function completeChat(writer, messages, signal) {
-  if (writer.aiMethod === "auto") {
-    const prompt = messages.map((m) => m.content).join("\n\n");
-    const result = await askChatGptTab(prompt, {
-      sessionMode: writer.chatgptSession,
-      modelLabel: writer.chatgptModel,
-      timeoutMs: CHAT_GENERATE_TIMEOUT_MS,
-      batch: true,
-      signal
-    }).catch((err) => (signal?.aborted ? { stopped: true } : { ok: false, error: err?.message || String(err) }));
-    if (result?.stopped) return { ok: false, stopped: true };
-    if (!result?.ok) return { ok: false, error: result?.error || "the ChatGPT tab gave no answer" };
-    return { ok: true, text: result.text, model: writer.chatgptModel || "chatgpt" };
-  }
+// completeChat (the extension's own direct-OpenAI/writer.apiKey call) was
+// removed here: generateResume now gets the finished text from the server's
+// GENERATE_CONTENT appRequest instead, so the API key never has to reach
+// this extension at all (see ai.js on the backend). Test Connection, below,
+// is a separate, still-local feature -- the extension's own ChatGPT Settings
+// panel checking a key the user is about to type, before anything is saved
+// anywhere -- and keeps using the key the user is actively testing.
 
-  if (!writer.apiKey) {
-    return { ok: false, error: "no API key set — add it under ChatGPT Settings (the GPT button)" };
-  }
-
-  const timeout = AbortSignal.timeout(CHAT_GENERATE_TIMEOUT_MS);
-  const abort = signal ? AbortSignal.any([timeout, signal]) : timeout;
-  try {
-    const res = await fetch(OPENAI_CHAT_ENDPOINT, {
-      method: "POST",
-      headers: { "Content-Type": "application/json", Authorization: `Bearer ${writer.apiKey}` },
-      body: JSON.stringify({ model: writer.model, messages }),
-      signal: abort
-    });
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-    if (!res.ok) {
-      return { ok: false, error: `HTTP ${res.status} — ${data?.error?.message || res.statusText}` };
-    }
-    const text = data?.choices?.[0]?.message?.content?.trim();
-    if (!text) return { ok: false, error: "the model returned an empty answer" };
-    return { ok: true, text, model: data?.model || writer.model };
-  } catch (err) {
-    if (signal?.aborted) return { ok: false, stopped: true };
-    return {
-      ok: false,
-      error:
-        err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? `no answer in ${CHAT_GENERATE_TIMEOUT_MS / 1000}s`
-          : `${err?.message || err}`
-    };
-  }
-}
-
-// Test Connection's own fixed round trip, same two methods as completeChat.
+// Test Connection's own fixed round trip.
 const TEST_MESSAGE = "Hello, GPT. can you receive this message? if you received data, reply OK or not reply NOT";
 // Not a fixed "give up after N seconds" — a reasoning model can genuinely
 // take minutes to answer even this one short test message, so this waits for
@@ -3260,34 +3321,22 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
     return { ok: false, skipped: true, error: "no description was read from the page" };
   }
 
-  // Which bid profile, what prompt, master resume and style apply is still
-  // the app's call — it owns the collector and the ChatGPT settings.
-  const writerReply = await sendAppRequest({ type: "RESOLVE_WRITER", profileId: profile.id }, { signal });
-  if (writerReply.stopped) return { stopped: true };
-  if (!writerReply.ok) return writerReply;
-  const writer = writerReply.writer;
-
-  const useMaster = writer.masterResumeMode !== "none";
-  const masterResume = useMaster ? (writer.masterResume || "").trim() : "";
-  const userContent = masterResume
-    ? `=== JOB DESCRIPTION ===\n${description}\n\n=== MASTER RESUME ===\n${masterResume}`
-    : description;
-  const messages = [
-    { role: "system", content: writer.prompt },
-    { role: "user", content: userContent }
-  ];
-
+  // Which prompt, master resume, API key and method apply — and the actual
+  // ChatGPT call itself — are the server's job now: the key never reaches
+  // this extension (see ai.js on the backend). Only the resume *style*
+  // template stays local, since it's this profile's own saved markup, not
+  // server-owned data.
   onStage("waiting");
-  const reply = await completeChat(writer, messages, signal);
-  if (reply.stopped) return { stopped: true };
-  if (!reply.ok) return reply;
-  const text = reply.text;
+  const genReply = await sendServerRequest({ type: "GENERATE_CONTENT", profileName: profile.name, descriptionText: description }, { signal });
+  if (genReply.stopped) return { stopped: true };
+  if (!genReply.ok) return genReply;
+  const text = genReply.text;
 
   onStage("building");
   let template;
   const styleWarnings = [];
   try {
-    template = await loadTemplate(writer.resumeStyle, profile.id, (msg) => styleWarnings.push(msg));
+    template = await loadTemplate(profile.resumeStyle, profile.id, (msg) => styleWarnings.push(msg));
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
@@ -3312,7 +3361,7 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
     data: parsed,
     raw: text,
     warnings,
-    model: reply.model
+    model: genReply.model
   };
 }
 
@@ -3422,7 +3471,7 @@ async function saveJob(job, detail, resume, signal, user) {
   };
 
   try {
-    const { res, data } = await postJson(SAVE_ENDPOINT, payload, signal);
+    const { res, data } = await postJson(saveEndpoint(), payload, signal);
     if (res.ok) return { ok: true, status: res.status };
     // The collector's own error body, when it sends one — a bare status code
     // on a 500 says nothing about which part of the payload it choked on.
@@ -3431,7 +3480,7 @@ async function saveJob(job, detail, resume, signal, user) {
     return { ok: false, status: res.status, error };
   } catch (err) {
     if (signal?.aborted) return { ok: false, stopped: true, error: STOPPED };
-    return { ok: false, error: describeFetchError(err, SAVE_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, saveEndpoint()) };
   }
 }
 
@@ -3718,33 +3767,89 @@ async function catchJobFromTabs() {
   return found;
 }
 
-// Manual Generate used to run entirely here — duplicate check, the ChatGPT
-// call, the resume build, the save — all inside this service worker. That
-// turned out to be exactly why it would hang forever with no recovery: Chrome
-// can kill this worker mid-await with zero warning, silently abandoning
-// whatever it was doing. The whole pipeline now runs in the desktop app
-// instead (desktop-app/src/bid-profiles.js's generateManual), which has no
-// such lifecycle. This function is now only a relay: forward the job,
-// broadcast whatever comes back. requestId lets the panel match this to the
-// right click even if its connection to this worker goes stale meanwhile (a
-// real possibility across a worker restart) — same reasoning as before, just
-// with less work happening on this side of it.
+// Manual Generate's own duplicate check, resume build and save — the same
+// per-profile pipeline the feed's own buildFor()/checkExisting()/saveJob()
+// already run for every caught job, just for the one job pasted in here
+// instead of one read off a board. (Manual Generate used to run this way
+// too, then moved to the desktop app over bridge.js's local socket to dodge
+// Chrome's MV3 service-worker kill, then moved to sendAppRequest/
+// trackedAppRequest when that socket was replaced by the backend relay —
+// now that there is no longer any app answering it, it is back here, on the
+// same footing as the feed path it already shares these functions with.)
+// requestId lets the panel match this to the right click even if its
+// connection to this worker goes stale meanwhile (a real possibility across
+// a worker restart).
 function announceManualResult(requestId, payload) {
   const tagged = { ...payload, requestId };
   broadcast({ type: "MANUAL_RESULT", requestId, payload: tagged });
   return tagged;
 }
 
+// So the panel's status line (sidepanel.js's showManualStatus, driven off
+// GEN_PROGRESS) reflects what this worker is actually doing right now,
+// rather than guessing from the click alone -- "Sending information to the
+// extension…" (shown locally, before this worker has even answered) is all
+// the panel can honestly say on its own; everything after that is real
+// progress only this side knows about.
+function announceManualProgress(requestId, text) {
+  broadcast({ type: "GEN_PROGRESS", requestId, text });
+}
+
+// The pasted text, as the markup /save-data stores in job_des. Typed text has
+// no HTML of its own, so its blank lines are turned into paragraphs and its
+// single newlines into breaks, escaped first so a posting that mentions a tag
+// cannot inject one.
+function manualDescriptionHtml(text) {
+  return text
+    .split(/\n{2,}/)
+    .map((block) => block.trim())
+    .filter(Boolean)
+    .map((block) => `<p>${escapeHtml(block).replace(/\n/g, "<br>")}</p>`)
+    .join("\n");
+}
+
 async function generateManual(input, requestId) {
   const company = String(input?.company || "").trim();
   const title = String(input?.title || "").trim();
+  const url = String(input?.url || "").trim();
   const description = String(input?.description || "").trim();
   if (!company || !title || !description) {
     return { ok: false, error: "company, job title and job description are all required" };
   }
-  const reply = await trackedAppRequest({ type: "GENERATE_MANUAL", job: input });
-  if (reply.stopped) return { ok: false, stopped: true };
-  return announceManualResult(requestId, reply);
+
+  const selection = await selectedProfiles();
+  if (!selection.ok) return { ok: false, error: selection.error };
+
+  const { signal, done } = trackedSignal();
+  try {
+    announceManualProgress(requestId, "Checking whether the collector already has this job…");
+    const job = { href: url, company, title };
+    const check = await checkExisting(job, signal, selection.profiles);
+    if (check.stopped) return { ok: false, stopped: true };
+    if (!check.pending.length) {
+      return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
+    }
+
+    const detail = { ok: true, descriptionFound: true, descriptionText: description, descriptionHtml: manualDescriptionHtml(description) };
+
+    const results = [];
+    for (const profile of check.pending) {
+      announceManualProgress(requestId, `Communicating with ChatGPT for ${profile.name}…`);
+      const result = await buildFor(job, detail, profile, signal);
+      if (result.stopped) return { ok: false, stopped: true };
+      results.push(result);
+    }
+
+    return announceManualResult(requestId, {
+      ok: true,
+      duplicate: false,
+      results,
+      existingOn: check.existing,
+      checkError: check.error
+    });
+  } finally {
+    done();
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -3921,7 +4026,7 @@ const MAX_RECRUITERS = 2000;
 const GMAIL_LOAD_TIMEOUT = 45000;
 const FILL_ATTEMPTS = 4;
 const SEND_CONFIRM_TIMEOUT = 30000;
-const RECRUITER_SENDS_ENDPOINT = `${API_BASE}/api/recruiter-sends`;
+const recruiterSendsEndpoint = () => `${apiBase}/api/recruiter-sends`;
 
 const isEmail = (s) => /^[^\s@<>()"',;]+@[^\s@<>()"',;]+\.[^\s@<>()"',;]+$/.test(s);
 const addressKey = (address) => String(address || "").trim().toLowerCase();
@@ -4051,14 +4156,14 @@ async function clearRecruiters(profileId) {
 // The addresses the database holds a sent email for, from these profiles.
 async function sentAddresses(profiles) {
   try {
-    const res = await fetch(RECRUITER_SENDS_ENDPOINT, { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(recruiterSendsEndpoint(), { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     const data = await res.json().catch(() => null);
     if (!res.ok || !Array.isArray(data?.sends)) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const ids = new Set(profiles.map((p) => String(p.id)));
     const mine = data.sends.filter((s) => s.profile_id == null || ids.has(String(s.profile_id)));
     return { ok: true, addresses: new Set(mine.map((s) => addressKey(s.email_address))) };
   } catch (err) {
-    return { ok: false, error: describeFetchError(err, RECRUITER_SENDS_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, recruiterSendsEndpoint()) };
   }
 }
 
@@ -4072,7 +4177,7 @@ async function saveRecruiterSend(send) {
   for (const record of waiting) {
     try {
       if (error) throw new Error(error);
-      const res = await fetch(RECRUITER_SENDS_ENDPOINT, {
+      const res = await fetch(recruiterSendsEndpoint(), {
         method: "POST",
         headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
         body: JSON.stringify(record),
@@ -4080,7 +4185,7 @@ async function saveRecruiterSend(send) {
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
     } catch (err) {
-      error = error || describeFetchError(err, RECRUITER_SENDS_ENDPOINT);
+      error = error || describeFetchError(err, recruiterSendsEndpoint());
       left.push(record);
     }
   }
@@ -4477,31 +4582,82 @@ async function preflight(options = {}) {
   }
 
   // Collector reachability, which bid profile is linked, and ChatGPT
-  // readiness are the app's own decisions now (see bid-profiles.js) — it
-  // already knows the browser-profile → bid-profile link and the ChatGPT
-  // settings, so there is nothing left for this extension to look up or
-  // match on its own behalf. This only asks and shows what comes back.
-  const appChecks = await trackedAppRequest({ type: "PREFLIGHT_CHECKLIST" });
-  if (appChecks?.stopped) return { ready: false, checks, stopped: true };
-  if (Array.isArray(appChecks)) {
-    for (const c of appChecks) add(c.id, c.label, c.state, c.detail);
-  } else {
-    add("app", "Bid Bot app", "fail", appChecks?.error || "could not reach the app");
-  }
+  // readiness — read directly now (see checklistFor below); there is no
+  // longer an app on the other end of a socket to ask for them.
+  for (const c of await checklistFor()) add(c.id, c.label, c.state, c.detail);
 
   return { ready: !checks.some((c) => c.state === "fail"), checks };
+}
+
+// The collector/profile/ChatGPT lines of the readiness checklist above —
+// the same ground selectedProfiles()/getSettings() already cover for an
+// actual run, just read up front and all at once.
+async function checklistFor() {
+  const checks = [];
+  const add = (id, label, state, detail) => checks.push({ id, label, state, detail });
+
+  const list = await listProfiles();
+  if (!list.ok) {
+    add("collector", "Collector", "fail", `not reachable — ${list.error}`);
+  } else {
+    add("collector", "Collector", "ok", `${list.profiles.length} dashboard profile${list.profiles.length === 1 ? "" : "s"}`);
+  }
+
+  const { linkedBidProfile: linkedId = null } = await chrome.storage.local.get("linkedBidProfile");
+  if (!linkedId) {
+    add("profiles", "Profiles", "fail", "no bid profile linked to this browser profile — link one under Browser Profile");
+  } else if (!list.ok) {
+    add("profiles", "Profiles", "warn", "not checked — the collector did not answer");
+  } else {
+    const profile = list.profiles.find((p) => String(p.id) === String(linkedId));
+    if (profile) add("profiles", "Profiles", "ok", `linked to this browser profile: ${profile.name}`);
+    else add("profiles", "Profiles", "fail", LINK_GONE);
+  }
+
+  // The ChatGPT key/model/method are server-owned now (see the bot app's own
+  // ChatGPT & extensions settings) — this extension only holds a connector
+  // token, not the backend's admin key, so it genuinely cannot check the
+  // server's own readiness from here. This used to check a per-install
+  // local setting instead, which stopped being what GENERATE_CONTENT
+  // actually reads a while ago, so it had been reporting a false "no API
+  // key" even when the server was configured correctly.
+  add("chatgpt", "ChatGPT", "ok", "resolved by the server when a job is generated — configure the key under the bot app's ChatGPT & extensions settings");
+
+  return checks;
 }
 // ---------------------------------------------------------------------------
 // Panel API
 // ---------------------------------------------------------------------------
 
-async function handle(msg) {
+// Exported for server-link.js's own extRequest dispatch (the backend asking
+// this extension to drive a real ChatGPT tab) — this and server-link.js's
+// import of it below form a circular ES module pair with background.js, safe
+// here because handle() is only ever called later, from an async WS
+// callback, never during either module's own top-level evaluation.
+export async function handle(msg) {
   switch (msg?.type) {
     // With the human check being waited on, if there is one, so a panel
     // opened mid-pause says so.
     case "GET_STATE": {
       const { jobs = [] } = await chrome.storage.local.get("jobs");
       return { ok: true, jobs, verifyPause };
+    }
+
+    // The desktop app's own storage proxy for the server-relay transport
+    // (engine.js's createServerExtEngineInstance) -- there is no socket the
+    // app owns to read/write this extension's chrome.storage.local
+    // directly, so it goes through the same extRequest channel as every
+    // other panel action. syncLinkedProfile() (main.js) is what actually
+    // calls this, to push `linkedBidProfile` into the real extension
+    // storage linkedProfile() reads.
+    case "STORAGE_LOCAL_GET": {
+      const value = await chrome.storage.local.get(msg.keys ?? null);
+      return { ok: true, value };
+    }
+
+    case "STORAGE_LOCAL_SET": {
+      await chrome.storage.local.set(msg.items || {});
+      return { ok: true };
     }
 
     // The panel's "Show the tab" while a run waits on a human check.
@@ -4564,7 +4720,7 @@ async function handle(msg) {
           .catch((err) => wasStopped(err) || signal.aborted || reportFeedError(err));
         drainChecks();
         if (visitEnabled) buildNow();
-        return { ok: true, tabId: null, visitEnabled, saveEnabled, captureMode, terms, endpoint: SAVE_ENDPOINT };
+        return { ok: true, tabId: null, visitEnabled, saveEnabled, captureMode, terms, endpoint: saveEndpoint() };
       }
 
       const tabId = await openFeedTab(source, searchPageUrl(source, search, terms[0]));
@@ -4589,7 +4745,7 @@ async function handle(msg) {
       if (visitEnabled) buildNow();
 
       return {
-        ok: true, tabId, visitEnabled, saveEnabled, captureMode, terms, endpoint: SAVE_ENDPOINT, ...reply
+        ok: true, tabId, visitEnabled, saveEnabled, captureMode, terms, endpoint: saveEndpoint(), ...reply
       };
     }
 
@@ -4615,12 +4771,10 @@ async function handle(msg) {
     }
 
     // Everything STOP does, plus the one kind of "stuck" STOP was never able
-    // to reach: a preflight check or a Manual Generate waiting on the app
-    // (and, through it, a real ChatGPT call or a slow collector) that never
-    // comes back. Those run outside the feed/queue STOP already covers, so
-    // they needed their own abort path (see trackedAppRequest above) and
-    // their own way to tell the app to actually stop the work, not just give
-    // up on waiting for it.
+    // to reach: a Manual Generate waiting on a real ChatGPT call or a slow
+    // collector that never comes back. That runs outside the feed/queue STOP
+    // already covers, so it needed its own abort path — see trackedSignal()
+    // above.
     case "FORCE_STOP": {
       visitEnabled = false;
       building = false;
@@ -4633,11 +4787,7 @@ async function handle(msg) {
       );
       queueStatus({ stopped: true });
 
-      abortInFlightAppRequests();
-      // Fire-and-forget: this only tells the app to drop whatever it was
-      // doing for this browser profile (see main.js's STOP_GENERATE case) —
-      // the panel has already moved on by the time this settles.
-      sendAppRequest({ type: "STOP_GENERATE" }).catch(() => {});
+      abortInFlightRequests();
 
       return { ok: true, stoppedFeed: stopped.some(Boolean), pending: queue.length };
     }
@@ -4858,12 +5008,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   // Auto Fill's messages to the sample form page; the page answers them.
   if (msg?.type === "AUTOFILL_RUN" || msg?.type === "AUTOFILL_CATCH") return false;
-  // bridge.js's own listener (registered before this one, see the import at
-  // the top of this file) answers these — leave them alone, or handle()'s
-  // synchronous "unknown message type" reply below could win the race and
-  // the Connector section in sidepanel.js sees a false "couldn't save" or
-  // a wrong/stale status.
-  if (msg?.type === "BRIDGE_SET_IDENTITY" || msg?.type === "BRIDGE_GET_STATUS") return false;
 
   (async () => {
     let reply;

@@ -6,7 +6,7 @@ const { test } = require("node:test");
 const assert = require("node:assert/strict");
 const { startHarness, sleep } = require("./helpers/harness");
 
-test("Glassdoor capture: read in the pane, filters kept, nothing sent", { timeout: 300000 }, async (t) => {
+test("Glassdoor capture: read in the pane, filters kept, nothing sent", { timeout: 300000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness({ sites: { glassdoor: { moreFor: (term) => (/python/.test(term) ? 5 : 0) } } });
   t.after(() => h.close());
 

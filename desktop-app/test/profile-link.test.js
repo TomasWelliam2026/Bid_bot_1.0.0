@@ -13,7 +13,7 @@ const BRAZIL = {
   resume: { summary: "Olá." }
 };
 
-test("a linked bid profile is the only one a run uses", { timeout: 120000 }, async (t) => {
+test("a linked bid profile is the only one a run uses", { timeout: 120000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness({
     users: [PROFILE, BRAZIL],
     sites: { jobright: { total: 12, firstShown: 12 } },

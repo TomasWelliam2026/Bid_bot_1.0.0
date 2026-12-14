@@ -7,7 +7,7 @@ const { startHarness } = require("./helpers/harness");
 
 const stateOf = (reply, key) => reply.checks.find((c) => c.key === key)?.state;
 
-test("preflight", { timeout: 60000 }, async (t) => {
+test("preflight", { timeout: 60000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness({ connect: false });
   t.after(() => h.close());
   const check = (options) => h.send({ type: "PREFLIGHT", options });

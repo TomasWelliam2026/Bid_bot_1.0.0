@@ -624,6 +624,17 @@ chrome.runtime.onMessage.addListener((msg) => {
     return false;
   }
 
+  // background.js's own running commentary on a Manual Generate in flight
+  // (announceManualProgress) — stale once a newer click starts (checked the
+  // same way settleManualResult already guards MANUAL_RESULT against one).
+  if (msg?.type === "GEN_PROGRESS") {
+    if (msg.requestId === pendingManualRequestId) {
+      manualProgressSeenFor = msg.requestId;
+      showManualStatus(msg.text);
+    }
+    return false;
+  }
+
   if (msg?.type === "FEED_STATUS") {
     const s = msg.status;
     setRunning(s.streaming);
@@ -1026,7 +1037,6 @@ function showSearchPanel(open) {
   openSearchEl.setAttribute("aria-expanded", String(open));
   restoreSearch();
   if (open) {
-    showGptPanel(false);
     showUserPanel(false);
   }
   setPanelVisible(searchPanelEl, open);
@@ -1236,6 +1246,7 @@ function renderManualResult({ results = [], duplicate, existingOn = [], checkErr
 // a no-op. See the MANUAL_RESULT handler above and generateManual() in
 // background.js for why there are two.
 let pendingManualRequestId = null;
+let manualProgressSeenFor = null; // requestId of the last GEN_PROGRESS actually shown
 
 function settleManualResult(requestId, reply) {
   if (!requestId || requestId !== pendingManualRequestId) return;
@@ -1268,7 +1279,22 @@ manualGenerateEl.addEventListener("click", async () => {
   const requestId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
   pendingManualRequestId = requestId;
   manualGenerateEl.disabled = true;
-  showManualStatus("Checking whether the collector already has this job…");
+  // The honest starting point: all this side knows right now is that the
+  // request is going out. background.js's own GEN_PROGRESS broadcasts (see
+  // announceManualProgress) take over the moment it actually starts working
+  // — "Checking whether the collector already has this job…" first, then a
+  // "Communicating with ChatGPT for …" line per profile.
+  showManualStatus("Sending information to the extension…");
+  // Covers the gap when nothing else does: a slow or just-reconnecting
+  // extension (see server-ext-link.js's own retry/grace handling) can leave
+  // this on "Sending…" for several real seconds with no GEN_PROGRESS yet —
+  // this says so instead of looking stuck, and backs off the moment real
+  // progress arrives.
+  setTimeout(() => {
+    if (pendingManualRequestId === requestId && manualProgressSeenFor !== requestId) {
+      showManualStatus("Waiting for a response…");
+    }
+  }, 2500);
 
   const reply = await send({ type: "GENERATE_MANUAL", job: { company, title, url, description }, requestId });
 
@@ -1333,9 +1359,6 @@ catchJobEl.addEventListener("click", async () => {
 // free-text escape hatch; country and role are picked from the profiles.
 const SETTINGS_FIELDS = ["country", "role"]; // the API key and model have their own panel and Save
 
-const CUSTOM_MODEL = "__custom__";
-const modelEl = $("model");
-const modelCustomEl = $("modelCustom");
 const saveProfileEl = $("saveProfile");
 const revertProfileEl = $("revertProfile");
 const profileStatusEl = $("profileStatus");
@@ -1354,112 +1377,11 @@ let defaults = { prompt: "", resumeStyle: "DE-1" };
 // them: ignoring case and surrounding spaces.
 const matchKey = (s) => String(s ?? "").trim().toLowerCase();
 
-// A model the list does not carry — a pinned snapshot, or one released after
-// this build — selects Custom… and shows the free-text box.
-function setModelControls(model) {
-  const known = [...modelEl.options].some((o) => o.value === model);
-  modelEl.value = known ? model : CUSTOM_MODEL;
-  modelCustomEl.value = known ? "" : model;
-  modelCustomEl.hidden = known;
-}
-
-// Only the key is trimmed — silently rewriting what was typed is worse than
-// storing it as-is.
-function readGptForm() {
-  return {
-    apiKey: $("apiKey").value.trim(),
-    model: modelEl.value === CUSTOM_MODEL ? modelCustomEl.value.trim() : modelEl.value,
-    aiMethod: gptMethod(),
-    chatgptSession: chatgptSessionEl.value,
-    chatgptModel: readChatgptModel()
-  };
-}
-
 function readForm() {
   return { country: countryEl.value, role: roleEl.value };
 }
 
-// API / Auto — which of them asks ChatGPT, picked above the fields each
-// one needs. "auto" also hides what the other one needs, so the panel only
-// ever shows the fields the picked method actually reads.
-const gptMethodApiEl = $("gpt-method-api");
-const gptMethodAutoEl = $("gpt-method-auto");
-const gptApiFieldsEl = $("gptApiFields");
-const gptAutoFieldsEl = $("gptAutoFields");
-const chatgptSessionEl = $("chatgptSession");
-const chatgptModelEl = $("chatgptModel");
-const chatgptModelCustomEl = $("chatgptModelCustom");
-const CUSTOM_CHATGPT_MODEL = "__custom__";
-
-// Chat and Work are two different ways to start a new ChatGPT session (the
-// toggle on its own new-chat screen), and each offers its own set of models —
-// confirmed against a live, signed-in account. Custom… stays on both lists
-// since the account's own picker can differ from what shipped here.
-const CHATGPT_SESSION_MODELS = {
-  chat: ["GPT-6", "GPT-5.6 Sol", "GPT-5.6 Terra"],
-  work: ["GPT-6.1 Terra", "GPT-6.1 Sol", "GPT-6 Astra", "GPT-6 Sol", "GPT-6 Luna", "GPT-5.6 Sol", "GPT-5.6 Terra", "GPT-5.6 Luna"]
-};
-
-// Rebuilds the model list for the session picked, keeping `keepValue` picked
-// if that session's list still carries it (Custom… otherwise, as a model the
-// list does not carry — a pinned snapshot, or one released after this build
-// — always does).
-function renderChatgptModelOptions(session, keepValue) {
-  chatgptModelEl.replaceChildren();
-  for (const name of CHATGPT_SESSION_MODELS[session] || CHATGPT_SESSION_MODELS.chat) chatgptModelEl.append(new Option(name, name));
-  chatgptModelEl.append(new Option("Custom… (type the name as ChatGPT's picker shows it)", CUSTOM_CHATGPT_MODEL));
-  setChatgptModelControls(keepValue);
-}
-
-chatgptSessionEl.addEventListener("change", () => renderChatgptModelOptions(chatgptSessionEl.value, readChatgptModel()));
-
-// A name the built-in list does not carry — ChatGPT's picker varies by plan,
-// and gets new models between builds of this panel — selects Custom… and
-// shows the free-text box, the same way the API model field does.
-const readChatgptModel = () => (chatgptModelEl.value === CUSTOM_CHATGPT_MODEL ? chatgptModelCustomEl.value.trim() : chatgptModelEl.value);
-
-function setChatgptModelControls(name) {
-  const known = [...chatgptModelEl.options].some((o) => o.value === name);
-  chatgptModelEl.value = known || !name ? name || chatgptModelEl.options[0].value : CUSTOM_CHATGPT_MODEL;
-  chatgptModelCustomEl.value = known || !name ? "" : name;
-  chatgptModelCustomEl.hidden = known || !name;
-}
-
-chatgptModelEl.addEventListener("change", () => {
-  chatgptModelCustomEl.hidden = chatgptModelEl.value !== CUSTOM_CHATGPT_MODEL;
-  if (!chatgptModelCustomEl.hidden) chatgptModelCustomEl.focus();
-});
-
-const gptMethod = () => (gptMethodAutoEl.getAttribute("aria-checked") === "true" ? "auto" : "api");
-
-function setGptMethod(method) {
-  const auto = method === "auto";
-  gptMethodApiEl.setAttribute("aria-checked", String(!auto));
-  gptMethodApiEl.tabIndex = auto ? -1 : 0;
-  gptMethodAutoEl.setAttribute("aria-checked", String(auto));
-  gptMethodAutoEl.tabIndex = auto ? 0 : -1;
-  gptApiFieldsEl.hidden = auto;
-  gptAutoFieldsEl.hidden = !auto;
-  loadModelsEl.hidden = auto; // API-only — Auto has no key's own model list to load
-}
-
-for (const [btn, method] of [[gptMethodApiEl, "api"], [gptMethodAutoEl, "auto"]]) {
-  btn.addEventListener("click", () => {
-    setGptMethod(method);
-    showTestStatus("");
-  });
-}
-
-function fillGptForm(settings) {
-  $("apiKey").value = settings.apiKey ?? "";
-  setModelControls(settings.model ?? "");
-  chatgptSessionEl.value = settings.chatgptSession === "work" ? "work" : "chat";
-  renderChatgptModelOptions(chatgptSessionEl.value, settings.chatgptModel ?? "");
-  setGptMethod(settings.aiMethod === "auto" ? "auto" : "api");
-}
-
 function fillForm(settings) {
-  fillGptForm(settings);
   renderChoices(settings.country, settings.role);
 }
 
@@ -1487,18 +1409,9 @@ function syncProfileButtons() {
     profileStatusEl.className = "hint dirty";
     profileStatusEl.textContent = "Unsaved changes.";
   } else {
-    showKeyState(savedSettings?.apiKey, savedSettings?.aiMethod);
+    profileStatusEl.className = "hint";
+    profileStatusEl.textContent = "";
   }
-}
-
-function showKeyState(apiKey, aiMethod) {
-  profileStatusEl.className = "hint";
-  profileStatusEl.textContent =
-    aiMethod === "auto"
-      ? ""
-      : apiKey
-        ? "Key set. Resumes will be generated for jobs the collector does not have."
-        : "No key set — nothing will be saved, since a job is only sent once its resume is built.";
 }
 
 async function loadSettings() {
@@ -1512,128 +1425,7 @@ async function loadSettings() {
   savedSettings = reply.settings;
   fillForm(savedSettings);
   syncProfileButtons();
-  restoreModels(savedSettings.apiKey); // not waited for: it may ask OpenAI
 }
-
-// ---------------------------------------------------------------------------
-// The models the key can use
-//
-// The Model list starts as the built-in one in sidepanel.html. Once the key's
-// own models are loaded — asked of OpenAI by the worker, on Load models, when
-// a new key is entered, or on opening with a key whose list was never loaded
-// — it is exactly those: the names that always mean the latest version,
-// newest first, then the dated snapshots. Custom… stays for anything else.
-// ---------------------------------------------------------------------------
-
-const BUILTIN_MODELS = modelEl.innerHTML; // the HTML's own options, Custom… included
-const loadModelsEl = $("loadModels");
-const modelsStatusEl = $("modelsStatus");
-
-// Every send() here — even a plain API-key call like TEST_CONNECTION or
-// LIST_MODELS — is still routed through the picked profile's extension (see
-// main.js's rt:send), so right after launch, or right after switching
-// profiles, there's a real gap where that extension hasn't (re)connected yet
-// and any click here would just come back "that profile's extension is not
-// connected". Grey the buttons out and say so instead of letting them fail.
-const extOffline = () => !!window.bidbotDesktop && !window.bidbotDesktop.connected;
-
-function syncExtGatedButtons() {
-  const offline = extOffline();
-  loadModelsEl.title = offline ? "Waiting for the browser extension to connect…" : "";
-  testConnectionEl.title = offline ? "Waiting for the browser extension to connect…" : "";
-  loadModelsEl.classList.toggle("ext-offline", offline);
-  testConnectionEl.classList.toggle("ext-offline", offline);
-}
-window.addEventListener("bidbot-profile-changed", syncExtGatedButtons);
-
-function showModelsStatus(text, kind = "") {
-  modelsStatusEl.hidden = !text;
-  modelsStatusEl.className = `hint ${kind}`.trim();
-  modelsStatusEl.textContent = text;
-}
-
-// Which key a kept list belongs to, by its last four characters.
-const keyEnd = (key) => String(key || "").trim().slice(-4);
-
-function describeModels(list) {
-  const when = new Date(list.loadedAt).toLocaleString(undefined, { dateStyle: "short", timeStyle: "short" });
-  const snapshots = list.snapshots.length ? `, ${list.snapshots.length} snapshot(s)` : "";
-  return `${list.models.length} model(s)${snapshots} · ${when}`;
-}
-
-// The list's options from a loaded list, or the built-in ones with none,
-// keeping whatever model the form shows picked — a pick the new list does
-// not carry moves to Custom…, as a saved one always has.
-function renderModels(list) {
-  const picked = readForm().model;
-  if (!list) {
-    modelEl.innerHTML = BUILTIN_MODELS;
-  } else {
-    const group = (label, ids) => {
-      const g = document.createElement("optgroup");
-      g.label = label;
-      for (const id of ids) g.appendChild(new Option(id, id));
-      return g;
-    };
-    modelEl.replaceChildren();
-    if (list.models.length) modelEl.appendChild(group(`Available to your API key (${list.models.length})`, list.models));
-    if (list.snapshots.length) modelEl.appendChild(group(`Dated snapshots (${list.snapshots.length})`, list.snapshots));
-    modelEl.appendChild(new Option("Custom…", CUSTOM_MODEL));
-  }
-  setModelControls(picked);
-  syncProfileButtons();
-}
-
-async function loadModels(apiKey) {
-  apiKey = String(apiKey || "").trim();
-  if (!apiKey) {
-    showModelsStatus("Enter an API key first — the list is the models that key can use.", "warn");
-    return;
-  }
-  if (extOffline()) {
-    showModelsStatus("Waiting for the browser extension to connect…", "warn");
-    return;
-  }
-  loadModelsEl.disabled = true;
-  showModelsStatus("Loading the models this key can use…");
-  const reply = await send({ type: "LIST_MODELS", apiKey });
-  loadModelsEl.disabled = false;
-
-  if (!reply.ok) {
-    showModelsStatus(`Could not load the models: ${reply.error}`, "warn");
-    return;
-  }
-  // The list stays as it was rather than empty out.
-  if (!reply.models.length && !reply.snapshots.length) {
-    showModelsStatus(`This key can use none of OpenAI's text models (${reply.total} model(s) in all).`, "warn");
-    return;
-  }
-  renderModels(reply);
-  showModelsStatus(describeModels(reply), "saved");
-}
-
-// On opening: the list kept for this key — or, for a key whose list was
-// never loaded, loaded now.
-async function restoreModels(apiKey) {
-  const reply = await send({ type: "GET_MODELS" });
-  const list = reply.ok ? reply.list : null;
-  if (list && apiKey && list.keyEnd === keyEnd(apiKey)) {
-    renderModels(list);
-    showModelsStatus(describeModels(list));
-  } else if (apiKey) {
-    loadModels(apiKey);
-  }
-}
-
-loadModelsEl.addEventListener("click", () => loadModels($("apiKey").value));
-
-// A key typed or pasted in gets its own models, once the field is left. While
-// it is being edited, what the line says is about the key before — so it goes.
-$("apiKey").addEventListener("input", () => showModelsStatus(""));
-$("apiKey").addEventListener("change", () => {
-  const key = $("apiKey").value.trim();
-  if (key) loadModels(key);
-});
 
 // ---------------------------------------------------------------------------
 // Profiles
@@ -2298,70 +2090,6 @@ roleEl.addEventListener("change", () => {
 reloadProfilesEl.addEventListener("click", loadProfiles);
 
 // ---------------------------------------------------------------------------
-// Test connection
-
-//
-// Uses whatever is currently typed in API key and Model, not the saved
-// profile — the point is to check a key or model before committing to Save,
-// the same as trying it out. The worker sends one fixed prompt to OpenAI and
-// hands back the reply verbatim, so what is shown is exactly what came back,
-// not this panel's interpretation of it.
-// ---------------------------------------------------------------------------
-
-const testConnectionEl = $("testConnection");
-const testStatusEl = $("testStatus");
-syncExtGatedButtons(); // both elements this reaches for now exist
-
-function showTestStatus(text, kind = "") {
-  testStatusEl.hidden = !text;
-  testStatusEl.className = `hint ${kind}`.trim();
-  testStatusEl.textContent = text;
-}
-
-testConnectionEl.addEventListener("click", async () => {
-  if (extOffline()) {
-    showTestStatus("Waiting for the browser extension to connect…", "warn");
-    return;
-  }
-  const method = gptMethod();
-  let request;
-  if (method === "auto") {
-    const chatgptModel = readChatgptModel();
-    if (!chatgptModel) {
-      showTestStatus("Enter the model name as ChatGPT's own picker shows it.", "warn");
-      return;
-    }
-    request = { type: "TEST_CONNECTION", method, chatgptModel, chatgptSession: chatgptSessionEl.value };
-  } else {
-    const apiKey = $("apiKey").value.trim();
-    const model = modelEl.value === CUSTOM_MODEL ? modelCustomEl.value.trim() : modelEl.value;
-    if (!apiKey) {
-      showTestStatus("Enter an API key first.", "warn");
-      return;
-    }
-    if (!model) {
-      showTestStatus("Enter a model id, or pick one from the list.", "warn");
-      return;
-    }
-    request = { type: "TEST_CONNECTION", method, apiKey, model };
-  }
-
-  testConnectionEl.disabled = true;
-  showTestStatus(method === "auto" ? "Opening ChatGPT and asking it…" : "Testing…");
-
-  const reply = await send(request);
-
-  testConnectionEl.disabled = false;
-
-  if (!reply.ok) {
-    showTestStatus(`Failed: ${reply.error}`, "warn");
-    return;
-  }
-
-  showTestStatus(`Received: "${reply.reply}"`, "saved");
-});
-
-// ---------------------------------------------------------------------------
 // Style preview
 //
 // Fills a template the way a job's resume is filled — the worker's own
@@ -2440,16 +2168,6 @@ $("stylePreviewOpen").addEventListener("click", () => {
 
 $("stylePreviewClose").addEventListener("click", closePreview);
 
-// Typing, picking a model, or switching to Custom… all re-evaluate. The
-// profile cards re-evaluate on their own edits.
-$("apiKey").addEventListener("input", syncProfileButtons);
-modelCustomEl.addEventListener("input", syncProfileButtons);
-modelEl.addEventListener("change", () => {
-  modelCustomEl.hidden = modelEl.value !== CUSTOM_MODEL;
-  if (!modelCustomEl.hidden) modelCustomEl.focus();
-  syncProfileButtons();
-});
-
 // The settings to this extension's storage, then each edited profile to its
 // own dashboard tab. A profile that fails to save keeps its edits, so the
 // next Save tries it again.
@@ -2491,7 +2209,6 @@ saveProfileEl.addEventListener("click", async () => {
     profileStatusEl.textContent = `Saved, except ${failed.join("; ")} — press Save to try again.`;
     return;
   }
-  showKeyState(savedSettings.apiKey, savedSettings.aiMethod);
   showUserPanel(false);
 });
 
@@ -2499,51 +2216,6 @@ revertProfileEl.addEventListener("click", () => {
   profileDrafts.clear();
   if (savedSettings) renderChoices(savedSettings.country, savedSettings.role);
   syncProfileButtons();
-});
-
-// ---------------------------------------------------------------------------
-// ChatGPT Settings
-//
-// The API key and model, in a panel of their own beneath the GPT button. The
-// button opens and closes it, always on what is saved; Save stores them and
-// closes it.
-// ---------------------------------------------------------------------------
-
-const gptPanelEl = $("gptPanel");
-const openChatgptEl = $("openChatgpt");
-const gptStatusEl = $("gptStatus");
-
-function showGptStatus(text) {
-  gptStatusEl.hidden = !text;
-  gptStatusEl.className = "hint warn";
-  gptStatusEl.textContent = text || "";
-}
-
-function showGptPanel(open) {
-  openChatgptEl.setAttribute("aria-expanded", String(open));
-  showGptStatus("");
-  if (open) { // one panel at a time
-    showUserPanel(false);
-    showSearchPanel(false);
-  }
-  if (open && savedSettings) fillGptForm(savedSettings);
-  setPanelVisible(gptPanelEl, open);
-}
-
-openChatgptEl.addEventListener("click", () => showGptPanel(gptPanelEl.hidden));
-
-$("gptSave").addEventListener("click", async () => {
-  const patch = readGptForm();
-  if (patch.aiMethod === "auto") {
-    if (!patch.chatgptModel) return showGptStatus("Enter the model name as ChatGPT's own picker shows it.");
-  } else if (modelEl.value === CUSTOM_MODEL && !patch.model) {
-    return showGptStatus("Enter a model id, or pick one from the list.");
-  }
-  const reply = await send({ type: "SET_SETTINGS", patch });
-  if (!reply.ok) return showGptStatus(`Could not save: ${reply.error}`);
-  savedSettings = reply.settings;
-  syncProfileButtons();
-  showGptPanel(false);
 });
 
 // ---------------------------------------------------------------------------
@@ -2908,7 +2580,6 @@ function showUserPanel(open) {
     setPanelVisible(userPanelEl, open);
     return;
   }
-  showGptPanel(false); // one panel at a time
   showSearchPanel(false);
   // Fresh each time, so a profile just added or changed on the dashboard is
   // listed as it is now — and folded, so the list reads as a list of names.

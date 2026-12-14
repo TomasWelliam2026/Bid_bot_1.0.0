@@ -28,8 +28,22 @@ export const config = {
   /** Root of the archive. Documents land in {dataRoot}/{YYYY-MM-DD}/{company}/. */
   dataRoot: process.env.DATA_ROOT || 'D:/data',
 
-  /** The database lives in the backend's own folder, not the archive. */
+  /** Where the JSON store (store.js) keeps its records/users/settings --
+   *  the backend's own folder, not the archive (dataRoot, above, holds only
+   *  the rendered PDFs/DOCX files `storage.js` produces). */
+  storeDir: process.env.STORE_DIR || path.join(backendRoot, 'database', 'store'),
+
+  /** Legacy SQLite file, read once by migrate-sqlite.js if present. */
   dbFile: process.env.DB_FILE || path.join(backendRoot, 'database', 'jobsaver.db'),
+
+  /**
+   * Shared secret a browser extension must present in its WebSocket `hello`
+   * (see ext-link-server.js) before the server will relay anything to it.
+   * Unset on first run, the server mints one itself and persists it in the
+   * store -- read it back with GET /api/admin/ext-token. Set this instead to
+   * pin a known value (e.g. carried over from a previous install).
+   */
+  extConnectorToken: process.env.EXT_CONNECTOR_TOKEN || '',
 
   /**
    * Starting mode when the database has no stored preference:

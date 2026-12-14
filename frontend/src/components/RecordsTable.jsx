@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useLayoutEffect, useRef, useState } from 'react';
-import { API } from '../hooks/useArchive.js';
+import { API, API_KEY } from '../hooks/useArchive.js';
 import { hintFor } from '../lib/sheetSyncHints.js';
 
 // Kept in sync with the <th> list in the table below -- an error banner
@@ -556,7 +556,14 @@ export default function RecordsTable({
                           <a
                             key={kind}
                             className="doc"
-                            href={`${API}/api/records/${record.id}/file/${kind}`}
+                            // A plain link opened in a new tab can't carry the
+                            // x-api-key header every other request here uses
+                            // (fetch, in useArchive.js) -- server.js's own
+                            // auth middleware accepts the key as ?api_key=
+                            // for exactly this case (see useArchive.js's
+                            // EventSource, the other request that can't set
+                            // headers either).
+                            href={`${API}/api/records/${record.id}/file/${kind}${API_KEY ? `?api_key=${encodeURIComponent(API_KEY)}` : ''}`}
                             target="_blank"
                             rel="noreferrer"
                           >

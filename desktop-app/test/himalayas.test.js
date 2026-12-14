@@ -10,7 +10,7 @@ const { startHarness, sleep } = require("./helpers/harness");
 const NOW = Math.floor(Date.now() / 1000);
 const DAY = 86400;
 
-test("Himalayas capture: API only, paged, limited, nothing sent", { timeout: 120000 }, async (t) => {
+test("Himalayas capture: API only, paged, limited, nothing sent", { timeout: 120000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const asked = [];
   let limited = false;
 

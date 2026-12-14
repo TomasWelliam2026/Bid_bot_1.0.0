@@ -1,32 +1,23 @@
-// A persistent "Connector" section for naming this browser profile for the
-// Bid Bot desktop app's bar, and pairing it with the app's connector key —
-// shown always, not just first-run, so both can be viewed and updated at
-// any time — only when this side panel is running for real in a browser
-// (window.bidbotDesktop is the Electron app's own injected stand-in for
-// itself, see sidepanel.js's own use of it, e.g. CAPTURE_OFFERED/
-// RB_SEND_AS). Self-contained: touches only its own section element and
-// chrome.storage/chrome.runtime, nothing sidepanel.js itself owns.
+// A persistent "Connector" section for naming this browser profile and
+// pairing it with the backend server (see server-link.js) — shown always,
+// not just first-run, so both can be viewed and updated at any time — only
+// when this side panel is running for real in a browser (window.bidbotDesktop
+// is the Electron app's own injected stand-in for itself, see sidepanel.js's
+// own use of it, e.g. CAPTURE_OFFERED/RB_SEND_AS). Self-contained: touches
+// only its own section element and chrome.storage/chrome.runtime, nothing
+// sidepanel.js itself owns.
 
 (function () {
   if (window.bidbotDesktop) return; // this is the Electron app's own window, not a real browser
 
   // Holding this port open keeps the service worker alive for as long as
-  // this page stays open, so bridge.js's connection doesn't drop out from
-  // under a profile the user is actively looking at (see bridge.js).
+  // this page stays open, so the backend connection doesn't drop out from
+  // under a profile the user is actively looking at (see server-link.js's
+  // own keep-alive alarm for the rest of the gap, while the panel is closed).
   try {
     chrome.runtime.connect({ name: "bidbot-keepalive" });
   } catch {
-    /* the worker was mid-restart; the recurring alarm in bridge.js covers it */
-  }
-
-  // One status word maps to one dot colour + one line of copy — the dot
-  // alone (see CSS below, data-status driven) is what reads at a glance;
-  // the text is there for anyone who wants the detail.
-  function describe({ status, profileName }) {
-    if (status === "connected") return `Connected as "${profileName}"`;
-    if (status === "connecting") return "Connecting…";
-    if (status === "wrong key") return "The app rejected this key — update it and save again";
-    return "Not connected yet";
+    /* the worker was mid-restart; the recurring alarm in server-link.js covers it */
   }
 
   const STYLE = `
@@ -50,7 +41,7 @@
 /* Always a narrow column (this is a browser side panel — there is no wide
    case to design for), so this is a plain two-row stack rather than
    something that only degrades gracefully to one: the brand/status line,
-   then the two fields as equal columns underneath. */
+   then the fields underneath. */
 #bridgeSection .bs-panel {
   display: flex;
   flex-direction: column;
@@ -181,8 +172,12 @@
             <input id="bridgeNameInput" type="text" placeholder="e.g. Sisu" autocomplete="off">
           </div>
           <div class="bs-field">
-            <label for="bridgeKeyInput">Connector key</label>
-            <input id="bridgeKeyInput" type="text" placeholder="paste the key from the app" autocomplete="off">
+            <label for="serverUrlInput">Backend URL</label>
+            <input id="serverUrlInput" type="text" placeholder="https://bidbot.example.com" autocomplete="off">
+          </div>
+          <div class="bs-field">
+            <label for="serverTokenInput">Connector token</label>
+            <input id="serverTokenInput" type="text" placeholder="paste the token from the dashboard" autocomplete="off">
           </div>
         </div>
       </div>`;
@@ -209,6 +204,13 @@
     document.body.append(notice);
   }
 
+  function describe({ status }) {
+    if (status === "connected") return "Connected";
+    if (status === "connecting") return "Connecting…";
+    if (status === "wrong key") return "The server rejected this token — update it and save again";
+    return "Not connected yet";
+  }
+
   async function init() {
     const el = section();
     hideTaskDetails(el);
@@ -221,57 +223,69 @@
     };
     keepClear();
     new ResizeObserver(keepClear).observe(el);
+
     const nameInput = el.querySelector("#bridgeNameInput");
-    const keyInput = el.querySelector("#bridgeKeyInput");
+    const serverUrlInput = el.querySelector("#serverUrlInput");
+    const serverTokenInput = el.querySelector("#serverTokenInput");
     const msg = el.querySelector("#bridgeSaveMsg");
 
     // Drives the status dot's colour (data-status, see the CSS above) as
     // well as the text — "saving…"/"couldn't save" are local-only states
     // the dot still needs to reflect, so this takes a bare string rather
-    // than only ever a {status, profileName} from BRIDGE_GET_STATUS/STATUS.
+    // than only ever a {status} from SERVER_LINK_GET_STATUS/STATUS.
     function setStatus(status, text) {
       el.dataset.status = status;
       msg.textContent = text;
     }
 
     async function refresh() {
-      const { bridgeProfileName, bridgeKey } = await chrome.storage.local.get(["bridgeProfileName", "bridgeKey"]);
-      if (document.activeElement !== nameInput) nameInput.value = bridgeProfileName || "";
-      if (document.activeElement !== keyInput) keyInput.value = bridgeKey || "";
-      lastSaved = { name: bridgeProfileName || "", key: bridgeKey || "" };
-      const current = await chrome.runtime.sendMessage({ type: "BRIDGE_GET_STATUS" }).catch(() => null);
+      const { serverLinkProfileName, serverLinkUrl, serverLinkToken } = await chrome.storage.local.get([
+        "serverLinkProfileName",
+        "serverLinkUrl",
+        "serverLinkToken"
+      ]);
+      if (document.activeElement !== nameInput) nameInput.value = serverLinkProfileName || "";
+      if (document.activeElement !== serverUrlInput) serverUrlInput.value = serverLinkUrl || "";
+      if (document.activeElement !== serverTokenInput) serverTokenInput.value = serverLinkToken || "";
+      lastSaved = { name: serverLinkProfileName || "", url: serverLinkUrl || "", token: serverLinkToken || "" };
+      const current = await chrome.runtime.sendMessage({ type: "SERVER_LINK_GET_STATUS" }).catch(() => null);
       setStatus(current?.status || "not set up", describe(current || {}));
     }
 
-    // No Save button — as soon as both fields hold something, this profile
-    // registers and connects to the app on its own; typing further (a typo
-    // fixed, the key replaced) just re-saves and reconnects with the new
-    // values, debounced so it doesn't fire on every keystroke.
+    // No Save button — as soon as the URL and token fields hold something,
+    // this profile registers and connects to the backend on its own; typing
+    // further (a typo fixed, the token replaced) just re-saves and
+    // reconnects with the new values, debounced so it doesn't fire on every
+    // keystroke.
     let debounceTimer = null;
-    let lastSaved = { name: "", key: "" };
+    let lastSaved = { name: "", url: "", token: "" };
     function scheduleAutoSave() {
       clearTimeout(debounceTimer);
       debounceTimer = setTimeout(autoSave, 500);
     }
     async function autoSave() {
       const name = nameInput.value.trim();
-      const key = keyInput.value.trim();
-      if (!name || !key) return; // nothing to register until both are filled in
-      if (name === lastSaved.name && key === lastSaved.key) return;
+      const url = serverUrlInput.value.trim();
+      const token = serverTokenInput.value.trim();
+      if (!url || !token) return; // nothing to register until both are filled in
+      if (name === lastSaved.name && url === lastSaved.url && token === lastSaved.token) return;
       setStatus("saving", "Saving…");
-      const reply = await chrome.runtime.sendMessage({ type: "BRIDGE_SET_IDENTITY", name, key }).catch(() => null);
+      const reply = await chrome.runtime
+        .sendMessage({ type: "SERVER_LINK_SET_IDENTITY", url, token, ...(name ? { name } : {}) })
+        .catch(() => null);
       if (reply?.ok) {
-        lastSaved = { name, key };
+        lastSaved = { name, url, token };
         setTimeout(refresh, 300);
       } else {
         setStatus("error", "Couldn't save — try again");
       }
     }
     nameInput.addEventListener("input", scheduleAutoSave);
-    keyInput.addEventListener("input", scheduleAutoSave);
+    serverUrlInput.addEventListener("input", scheduleAutoSave);
+    serverTokenInput.addEventListener("input", scheduleAutoSave);
 
     chrome.runtime.onMessage.addListener((m) => {
-      if (m?.type === "BRIDGE_STATUS") setStatus(m.status, describe({ status: m.status, profileName: nameInput.value }));
+      if (m?.type === "SERVER_LINK_STATUS") setStatus(m.status, describe({ status: m.status }));
     });
 
     await refresh();

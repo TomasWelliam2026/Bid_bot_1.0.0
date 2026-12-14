@@ -204,9 +204,8 @@ const BAR_CSS = `
   background-clip: text;
   color: transparent;
 }
-/* The panel's ChatGPT Settings, under the browser bar: the GPT button there
-   replaces the one beside its gear. */
-#openChatgpt,
+/* The panel's own User Settings button, under the browser bar: the one
+   there replaces it. */
 #openUserSettings { display: none; }
 /* The window is one column of three equal parts: Auto and Manual take two, so
    they end where Stop ends, and the run's status takes the third. */
@@ -228,6 +227,17 @@ const BAR_CSS = `
 #linkPanel .lp-head { margin-bottom: 6px; }
 #linkPanel .lp-head .field-label { margin: 0; }
 #linkPanel .lp-row { padding: 7px 0; border-top: 1px solid var(--line-soft, #e6e6ee); }
+/* Connector token: its own row above the Browser/Bid profile grid, same
+   field-label/.hint/.controls shape as the rest of the app's forms rather
+   than the 3-column grid .lp-row/.lp-head use. */
+#linkPanel .lp-token-row { padding-bottom: 10px; margin-bottom: 10px; border-bottom: 1px solid var(--line-soft, #e6e6ee); }
+#linkPanel .lp-token-row .controls { display: flex; align-items: center; gap: 6px; margin-top: 4px; flex-wrap: nowrap; }
+/* .form input[type="text"] sets width:100%, which — inside a wrapping flex
+   row — claims the whole row and pushes Copy/Rotate onto their own line
+   below it. flex-basis here (not width) is what actually sizes a flex item. */
+#linkPanel .lp-token-row .lp-token { width: auto; flex: 1 1 auto; min-width: 0; }
+#linkPanel .lp-token-row .lp-token-copy,
+#linkPanel .lp-token-row .lp-token-rotate { flex: none; }
 #linkPanel .lp-row:first-of-type { border-top: 0; }
 #linkPanel .lp-name { display: flex; align-items: center; gap: 6px; min-width: 0; font-size: 12.5px; font-weight: 600; }
 #linkPanel .lp-name-text { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -334,11 +344,16 @@ body > .gpt-panel {
 }
 /* The tools, as one cohesive group rather than six separate boxes — a shared
    surface and a hairline between each, with only the group's own corners
-   rounded, the way a segmented control reads as one control. */
+   rounded, the way a segmented control reads as one control. The surface
+   itself is a vertical gradient: white along the horizontal midline (the
+   baseline the icons sit on), mirrored the same both up to the top edge
+   and down to the bottom edge, fading out to the same --surface colour
+   the bar itself (and the avatar row above it) already sits on, rather
+   than a separate colour of its own. */
 #bidbot-bar .bb-tools {
   display: grid;
   grid-template-columns: repeat(5, minmax(0, 1fr));
-  background: var(--sunken, #eef0f5);
+  background: linear-gradient(to bottom, var(--surface, #fff) 0%, #fff 50%, var(--surface, #fff) 100%);
   border: 1px solid var(--line, #dcdce6);
   border-radius: 10px;
   overflow: hidden;
@@ -494,7 +509,7 @@ body > .gpt-panel {
   border-radius: 8px;
   cursor: pointer;
 }
-#bidbot-bar button:hover:not(:disabled) { border-color: var(--accent, #6a5fdb); }
+#bidbot-bar button:hover:not(:disabled) { background: var(--sunken, #eef0f5); }
 #bidbot-bar button.bb-stop {
   color: #fff;
   background: var(--err, #d6395a);
@@ -508,9 +523,9 @@ body > .gpt-panel {
 }
 #bidbot-bar .bb-octo-settings,
 #bidbot-bar .bb-user,
-#bidbot-bar .bb-gpt,
 #bidbot-bar .bb-link,
-#bidbot-bar .bb-pair-ext {
+#bidbot-bar .bb-server,
+#bidbot-bar .bb-ai-admin {
   width: 100%;
   /* A bit taller than the row's other, text-labelled buttons — the bigger
      icons below need the room, not just more icon crammed into the same
@@ -539,17 +554,13 @@ body > .gpt-panel {
 #bidbot-bar .bb-tools button:active:not(:disabled) .bb-octo-mask { transform: scale(0.94); }
 #bidbot-bar .bb-octo-settings .bb-octo-mask,
 #bidbot-bar .bb-user svg,
-#bidbot-bar .bb-gpt svg,
 #bidbot-bar .bb-link svg,
-#bidbot-bar .bb-pair-ext svg {
+#bidbot-bar .bb-server svg,
+#bidbot-bar .bb-ai-admin svg {
   display: block;
   margin: auto;
   transition: transform 0.14s ease;
 }
-/* The one filled glyph among five outlined ones reads noticeably heavier at
-   the same box size — trimmed down so its visual weight matches the rest,
-   not just its bounding box. */
-#bidbot-bar .bb-gpt svg { width: 17px; height: 17px; }
 /* The Octo mascot's own silhouette, as a CSS mask rather than a full-colour
    image — a plain glyph in the same colour as the other icon buttons
    (currentColor would be simplest, but a mask's background-color does not
@@ -573,10 +584,12 @@ body > .gpt-panel {
 #bidbot-bar button.bb-octo-settings[aria-expanded="true"],
 #bidbot-bar button.bb-user[aria-expanded="true"],
 #bidbot-bar button.bb-link[aria-expanded="true"],
-#bidbot-bar button.bb-gpt[aria-expanded="true"] {
+#bidbot-bar button.bb-ai-admin[aria-expanded="true"] {
   color: var(--accent, #6a5fdb);
+  /* Raised/open state reads from background colour alone now, not a border
+     change too -- a flatter, more consistent "this one's lifted" cue that
+     matches the tools row's own hover state just above. */
   background: var(--accent-soft, #ece9fb);
-  border-color: var(--accent-line, #c7bff3);
 }
 #bidbot-bar .bb-status {
   min-width: 0;
@@ -651,11 +664,6 @@ function buildBar() {
         <circle cx="9" cy="7" r="4"/><path d="M2 21v-1a6 6 0 0 1 6-6h3"/><circle cx="18" cy="17" r="2.5"/><path d="M18 12.5v2M18 19.5v2M13.5 17h2M20.5 17h2M14.8 13.8l1.4 1.4M19.8 18.8l1.4 1.4M14.8 20.2l1.4-1.4M19.8 15.2l1.4-1.4"/>
       </svg>
     </button>
-    <button type="button" class="bb-gpt" title="ChatGPT Settings" aria-label="ChatGPT Settings" aria-expanded="false" aria-controls="gptPanel">
-      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="currentColor">
-        <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>
-      </svg>
-    </button>
     <button type="button" class="bb-link" title="Browser profiles (connector extension)" aria-label="Browser profiles (connector extension)" aria-expanded="false" aria-controls="linkPanel">
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none"
            stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -663,22 +671,28 @@ function buildBar() {
         <path d="M14 11a5 5 0 0 0-7.5-.5l-3 3a5 5 0 0 0 7 7l1.7-1.7"/>
       </svg>
     </button>
-    <button type="button" class="bb-pair-ext" title="Pair a new browser profile's extension" aria-label="Pair a new browser profile's extension">
+    <button type="button" class="bb-server" title="Backend server URL and admin key (for extsrv: profiles)" aria-label="Backend server settings">
       <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="none"
            stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
-        <path d="M5 5H9.8A2.2 2.2 0 0 0 14.2 5H18A1 1 0 0 1 19 6V9.8A2.2 2.2 0 0 0 19 14.2V18A1 1 0 0 1 18 19H14.2A2.2 2.2 0 0 0 9.8 19H6A1 1 0 0 1 5 18V14.2A2.2 2.2 0 0 0 5 9.8V6A1 1 0 0 1 6 5Z"/>
-        <circle cx="16" cy="16" r="1.6"/>
-        <path d="M17.2 17.2L20.5 20.5"/>
+        <rect x="3" y="4" width="18" height="7" rx="1.6"/>
+        <rect x="3" y="13" width="18" height="7" rx="1.6"/>
+        <circle cx="7" cy="7.5" r="0.9" fill="currentColor" stroke="none"/>
+        <circle cx="7" cy="16.5" r="0.9" fill="currentColor" stroke="none"/>
+      </svg>
+    </button>
+    <button type="button" class="bb-ai-admin" title="Server-owned ChatGPT key, model and connector token" aria-label="ChatGPT settings">
+      <svg viewBox="0 0 24 24" width="20" height="20" aria-hidden="true" focusable="false" fill="currentColor">
+        <path d="M22.2819 9.8211a5.9847 5.9847 0 0 0-.5157-4.9108 6.0462 6.0462 0 0 0-6.5098-2.9A6.0651 6.0651 0 0 0 4.9807 4.1818a5.9847 5.9847 0 0 0-3.9977 2.9 6.0462 6.0462 0 0 0 .7427 7.0966 5.98 5.98 0 0 0 .511 4.9107 6.051 6.051 0 0 0 6.5146 2.9001A5.9847 5.9847 0 0 0 13.2599 24a6.0557 6.0557 0 0 0 5.7718-4.2058 5.9894 5.9894 0 0 0 3.9977-2.9001 6.0557 6.0557 0 0 0-.7475-7.0729zm-9.022 12.6081a4.4755 4.4755 0 0 1-2.8764-1.0408l.1419-.0804 4.7783-2.7582a.7948.7948 0 0 0 .3927-.6813v-6.7369l2.02 1.1686a.071.071 0 0 1 .038.052v5.5826a4.504 4.504 0 0 1-4.4945 4.4944zm-9.6607-4.1254a4.4708 4.4708 0 0 1-.5346-3.0137l.142.0852 4.783 2.7582a.7712.7712 0 0 0 .7806 0l5.8428-3.3685v2.3324a.0804.0804 0 0 1-.0332.0615L9.74 19.9502a4.4992 4.4992 0 0 1-6.1408-1.6464zM2.3408 7.8956a4.485 4.485 0 0 1 2.3655-1.9728V11.6a.7664.7664 0 0 0 .3879.6765l5.8144 3.3543-2.0201 1.1685a.0757.0757 0 0 1-.071 0l-4.8303-2.7865A4.504 4.504 0 0 1 2.3408 7.872zm16.5963 3.8558L13.1038 8.364 15.1192 7.2a.0757.0757 0 0 1 .071 0l4.8303 2.7913a4.4944 4.4944 0 0 1-.6765 8.1042v-5.6772a.79.79 0 0 0-.407-.667zm2.0107-3.0231l-.142-.0852-4.7735-2.7818a.7759.7759 0 0 0-.7854 0L9.409 9.2297V6.8974a.0662.0662 0 0 1 .0284-.0615l4.8303-2.7866a4.4992 4.4992 0 0 1 6.6802 4.66zM8.3065 12.863l-2.02-1.1638a.0804.0804 0 0 1-.038-.0567V6.0742a4.4992 4.4992 0 0 1 7.3757-3.4537l-.142.0805L8.704 5.459a.7948.7948 0 0 0-.3927.6813zm1.0976-2.3654l2.602-1.4998 2.6069 1.4998v2.9994l-2.5974 1.4997-2.6067-1.4997Z"/>
       </svg>
     </button>
     </div>
     <div class="bb-status" role="status">Looking for running browsers…</div>`;
   document.body.prepend(bar);
   document.body.prepend(titlebar);
-  // User Settings and ChatGPT Settings: the panel's own forms, moved beneath
-  // this bar, whose buttons stand in for the ones the panel has.
+  // User Settings: the panel's own form, moved beneath this bar, whose
+  // button stands in for the one the panel has.
   let after = bar;
-  for (const [selector, panelId, panelButton] of [[".bb-user", "userPanel", "openUserSettings"], [".bb-gpt", "gptPanel", "openChatgpt"]]) {
+  for (const [selector, panelId, panelButton] of [[".bb-user", "userPanel", "openUserSettings"]]) {
     const button = bar.querySelector(selector);
     button.addEventListener("click", () => document.getElementById(panelButton)?.click());
     const panel = document.getElementById(panelId);
@@ -871,24 +885,8 @@ function buildBar() {
   // of you, like this one always is. Plain, spoken sentences, not a dash
   // stitching two clauses together. Copied to the clipboard too, since it
   // has to be pasted into the side panel's first-run banner.
-  bar.querySelector(".bb-pair-ext").addEventListener("click", async (e) => {
-    const btn = e.currentTarget;
-    const reply = await ipcRenderer.invoke("app:newPairingToken").catch(() => null);
-    if (!reply?.token) {
-      showMiniToast(btn, "Couldn't get a connector key. Please try again.");
-      return;
-    }
-    try {
-      await navigator.clipboard.writeText(reply.token);
-      showMiniToast(btn, "Copied your connector key. Paste it into the new profile's side panel.");
-    } catch {
-      showMiniToast(btn, `Your connector key is ${reply.token}. Paste it into the new profile's side panel.`);
-    }
-  });
-
   // Centred under the circle, kept inside the window — a short hover label
-  // (a profile's name), nothing longer lives here any more (the connector
-  // key is the app's own toast now, see the bb-pair-ext handler above).
+  // (a profile's name), nothing longer lives here any more.
   function showTip(el, text) {
     tipEl.textContent = text;
     tipEl.hidden = false;
@@ -989,7 +987,7 @@ function buildBar() {
   linkPanel.id = "linkPanel";
   linkPanel.className = "form gpt-panel";
   linkPanel.hidden = true;
-  (document.getElementById("gptPanel") || bar).after(linkPanel);
+  (document.getElementById("userPanel") || bar).after(linkPanel);
 
   // Octo Browser Settings: its own panel, opened by the Octo button in the
   // title bar — the API token and folder name used to live inside Browser
@@ -1001,6 +999,311 @@ function buildBar() {
   octoPanel.className = "form gpt-panel";
   octoPanel.hidden = true;
   linkPanel.after(octoPanel);
+
+  // Backend server URL/admin key, and the server-owned ChatGPT key/model/
+  // method + connector token: same inline-slide panel pattern as the others
+  // above (octoPanel/linkPanel/userPanel) — these used to pop up as a
+  // floating overlay instead, which looked right but didn't act like the
+  // rest of the bar's own panels (no slide, no closing its siblings).
+  const serverButton = bar.querySelector(".bb-server");
+  const serverPanel = document.createElement("div");
+  serverPanel.id = "serverPanel";
+  serverPanel.className = "form gpt-panel";
+  serverPanel.hidden = true;
+  octoPanel.after(serverPanel);
+
+  const aiButton = bar.querySelector(".bb-ai-admin");
+  const aiPanel = document.createElement("div");
+  aiPanel.id = "aiPanel";
+  aiPanel.className = "form gpt-panel";
+  aiPanel.hidden = true;
+  serverPanel.after(aiPanel);
+
+  // Backend server URL + admin key -- what lets this app drive an
+  // "extsrv:" profile (see main.js's pollServerRoster/createServerExtEngineInstance)
+  // through the backend instead of this app's own local socket. Same
+  // inline slide panel as Octo/Browser Profile/User Settings, not a
+  // floating popover — it used to be one, which looked right once restyled
+  // but didn't open/close/act the way the rest of the bar's panels do.
+  // The backend passes OpenAI's own error body straight through (a raw JSON
+  // dump with an API key fragment in it, in the Test connection case) — fine
+  // for a log, not for a one-line status message next to a form field.
+  // Reduced to a short, plain sentence; falls back to the first line, capped,
+  // for anything not specifically recognized.
+  function friendlyError(text) {
+    const s = String(text || "").trim();
+    if (!s) return "Something went wrong.";
+    if (/\b401\b|incorrect api key|invalid api key|unauthorized/i.test(s)) return "That API key was rejected.";
+    if (/\b429\b|rate.?limit/i.test(s)) return "Rate limited — try again shortly.";
+    if (/the admin key does not match/i.test(s)) return s;
+    if (/could not reach|ENOTFOUND|ECONNREFUSED|ETIMEDOUT/i.test(s)) return "Could not reach the server.";
+    const firstLine = s.split("\n")[0];
+    return firstLine.length > 70 ? `${firstLine.slice(0, 67)}…` : firstLine;
+  }
+
+  // Same idea as Octo's token field's Show/Hide (app:saveOcto's reply
+  // already carries its real token) -- the Server admin key and ChatGPT API
+  // key never had an equivalent "fetch the real value on demand" IPC call,
+  // only the masked-dots placeholder below. revealFn is one of
+  // app:revealServerAdminKey/app:revealAiApiKey; valueKey is which field of
+  // its reply holds the real secret. Shows the real value in a plain text
+  // input while open; Hide puts the mask sentinel straight back (so a Save
+  // made right after without retyping still means "leave this key alone",
+  // not "set it to whatever happens to be showing").
+  // Same open/closed eye glyphs, swapped on toggle -- no text, so it reads
+  // the same as this app's other icon-only buttons (the gear, the link
+  // icon) instead of standing out as the one text button in a row of
+  // inputs.
+  const EYE_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M1 12s4-7 11-7 11 7 11 7-4 7-11 7-11-7-11-7Z"/><circle cx="12" cy="12" r="3"/></svg>';
+  const EYE_OFF_ICON = '<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M17.94 17.94A10.94 10.94 0 0 1 12 19c-7 0-11-7-11-7a21.3 21.3 0 0 1 5.06-5.94M9.9 4.24A10.4 10.4 0 0 1 12 4c7 0 11 7 11 7a21.3 21.3 0 0 1-2.16 3.19m-6.2-1.07a3 3 0 1 1-4.24-4.24"/><path d="M1 1l22 22"/></svg>';
+
+  function addRevealToggle({ keyInput, setKeyState, revealFn, valueKey, label }) {
+    const toggle = document.createElement("button");
+    toggle.type = "button";
+    toggle.className = "icon-btn bb-key-toggle";
+    toggle.innerHTML = EYE_ICON;
+    toggle.setAttribute("aria-label", `Show the ${label}`);
+    toggle.addEventListener("click", async () => {
+      if (keyInput.type === "text") {
+        keyInput.type = "password";
+        toggle.innerHTML = EYE_ICON;
+        toggle.setAttribute("aria-label", `Show the ${label}`);
+        if (keyInput.dataset.adminKeySet === "1" || keyInput.dataset.apiKeySet === "1") setKeyState(true);
+        return;
+      }
+      if (keyInput.dataset.adminKeySet === "1" || keyInput.dataset.apiKeySet === "1") {
+        const reply = await ipcRenderer.invoke(revealFn).catch(() => null);
+        keyInput.value = reply?.ok ? reply[valueKey] || "" : "";
+        // No longer the mask sentinel -- it's the real, editable value now,
+        // same as focusing the field does. Saving while it's shown sends
+        // this (a harmless no-op if untouched, a real edit if typed into);
+        // Hide (above) is what puts the sentinel back.
+        keyInput.dataset.masked = "";
+      }
+      keyInput.type = "text";
+      toggle.innerHTML = EYE_OFF_ICON;
+      toggle.setAttribute("aria-label", `Hide the ${label}`);
+    });
+    const row = document.createElement("div");
+    row.className = "controls";
+    row.style.flexWrap = "nowrap";
+    keyInput.replaceWith(row);
+    row.append(keyInput, toggle);
+    return row;
+  }
+
+  async function fillServerPanel() {
+    const current = await ipcRenderer.invoke("app:getServer").catch(() => ({ serverUrl: "", adminKeySet: false }));
+    serverPanel.innerHTML = `
+      <span class="field-label">Backend URL</span>
+      <input type="text" class="bb-server-url" placeholder="http://127.0.0.1:4500" autocomplete="off">
+      <span class="field-label">Admin key (x-api-key)</span>
+      <input type="password" class="bb-server-key" placeholder="leave blank if the server has none" autocomplete="off">
+      <div class="controls bb-server-row"><button type="button" class="primary bb-server-save">Save</button><span class="bb-server-msg"></span></div>`;
+    serverPanel.querySelector(".bb-server-row").style.marginTop = "10px";
+    const urlInput = serverPanel.querySelector(".bb-server-url");
+    const keyInput = serverPanel.querySelector(".bb-server-key");
+    const msg = serverPanel.querySelector(".bb-server-msg");
+    urlInput.value = current.serverUrl || "";
+
+    // Same masked-dots pattern as the ChatGPT API key field — the real value
+    // is never sent back to the renderer, so a blank field here used to look
+    // exactly like "no key saved" even when one was. A fixed row of dots
+    // means "something is set"; focusing clears it to type a new key,
+    // blurring with nothing typed restores the dots and changes nothing.
+    const MASK = "••••••••••••";
+    const keySet = () => keyInput.dataset.masked === "1";
+    const setKeyState = (hasKey) => {
+      keyInput.dataset.adminKeySet = hasKey ? "1" : "";
+      if (hasKey) {
+        keyInput.value = MASK;
+        keyInput.dataset.masked = "1";
+      } else {
+        keyInput.value = "";
+        keyInput.dataset.masked = "";
+      }
+    };
+    keyInput.addEventListener("focus", () => {
+      if (keySet()) {
+        keyInput.value = "";
+        keyInput.dataset.masked = "";
+      }
+    });
+    keyInput.addEventListener("blur", () => {
+      if (!keyInput.value && keyInput.dataset.adminKeySet === "1") setKeyState(true);
+    });
+    setKeyState(current.adminKeySet);
+    addRevealToggle({ keyInput, setKeyState, revealFn: "app:revealServerAdminKey", valueKey: "adminKey", label: "admin key" });
+
+    // What pollServerRoster() found the last time it tried this server — a
+    // wrong admin key or an unreachable URL used to fail completely
+    // silently, with nothing to tell this panel apart from "nothing paired
+    // yet".
+    if (current.error) {
+      msg.textContent = friendlyError(current.error);
+      msg.style.color = "var(--danger, #c0392b)";
+    }
+    serverPanel.querySelector(".bb-server-save").addEventListener("click", async () => {
+      msg.textContent = "Saving…";
+      msg.style.color = "var(--muted, #767685)";
+      const adminKey = keySet() ? "" : keyInput.value.trim();
+      const reply = await ipcRenderer.invoke("app:saveServer", { serverUrl: urlInput.value.trim(), adminKey }).catch(() => null);
+      if (reply?.ok && !reply.error) {
+        msg.textContent = "Saved — connected.";
+        msg.style.color = "var(--ok, #12915f)";
+        setKeyState(reply.adminKeySet);
+        showServerPanel(false);
+      } else if (reply?.ok) {
+        msg.textContent = friendlyError(reply.error);
+        msg.style.color = "var(--danger, #c0392b)";
+        setKeyState(reply.adminKeySet);
+      } else {
+        msg.textContent = friendlyError(reply?.error) || "Couldn't save.";
+        msg.style.color = "var(--danger, #c0392b)";
+      }
+    });
+  }
+
+  function showServerPanel(open) {
+    serverButton.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      setPanelVisible(serverPanel, open);
+      return;
+    }
+    for (const [panelId, panelButton] of [["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
+      const panel = document.getElementById(panelId);
+      if (panel && !panel.hidden) document.getElementById(panelButton)?.click();
+    }
+    showLinkPanel(false);
+    showOctoPanel(false);
+    showAiPanel(false);
+    fillServerPanel();
+    setPanelVisible(serverPanel, open);
+  }
+
+  serverButton.addEventListener("click", () => showServerPanel(serverPanel.hidden));
+
+  // The server-owned ChatGPT key/model/method, the connector token every
+  // extension install's Server settings is paired with, and the live roster
+  // of which installs are paired right now — this used to be its own panel
+  // on the frontend dashboard; moved here since the dashboard is for
+  // bid-profile data, and everything else about "which server" already
+  // lives in this app's own Server settings above.
+  async function fillAiPanel() {
+    aiPanel.innerHTML = `
+      <span class="field-label">ChatGPT API key</span>
+      <input type="password" class="bb-ai-key" placeholder="sk-…" autocomplete="off">
+      <span class="field-label">Model</span>
+      <input type="text" class="bb-ai-model" value="gpt-4o-mini">
+      <span class="field-label">Method</span>
+      <div class="controls bb-ai-method-row">
+        <select class="bb-ai-method"></select>
+        <span class="bb-ai-msg"></span>
+      </div>
+      <div class="controls bb-ai-row"><button type="button" class="primary bb-ai-save">Save</button><button type="button" class="bb-ai-test">Test</button></div>`;
+    const methodRow = aiPanel.querySelector(".bb-ai-method-row");
+    Object.assign(methodRow.style, { alignItems: "center", gap: "8px", marginTop: "0" });
+    aiPanel.querySelector(".bb-ai-method").style.width = "50%";
+    const method = aiPanel.querySelector(".bb-ai-method");
+    method.append(new Option("Direct API call", "api"), new Option("The extension's own ChatGPT tab", "auto"));
+    aiPanel.querySelector(".bb-ai-row").style.marginTop = "10px";
+
+    const keyInput = aiPanel.querySelector(".bb-ai-key");
+    const modelInput = aiPanel.querySelector(".bb-ai-model");
+    const methodSelect = aiPanel.querySelector(".bb-ai-method");
+    const msg = aiPanel.querySelector(".bb-ai-msg");
+
+    // A saved key never leaves the server, so this field can't ever show the
+    // real value back — but leaving it visibly empty looked like the key had
+    // just been wiped (see the admin-key bug this same pattern caused in the
+    // Server popover). A fixed row of dots stands in for "something is set"
+    // instead: focusing the field clears it so a real key can be typed, and
+    // it's restored on blur if nothing was. Saving with it still showing the
+    // dots sends no key at all (the server keeps the one it already has).
+    const MASK = "••••••••••••";
+    const keySet = () => keyInput.dataset.masked === "1";
+    const setKeyState = (hasKey) => {
+      keyInput.dataset.apiKeySet = hasKey ? "1" : "";
+      if (hasKey) {
+        keyInput.value = MASK;
+        keyInput.dataset.masked = "1";
+      } else {
+        keyInput.value = "";
+        keyInput.dataset.masked = "";
+      }
+    };
+    keyInput.addEventListener("focus", () => {
+      if (keySet()) {
+        keyInput.value = "";
+        keyInput.dataset.masked = "";
+      }
+    });
+    keyInput.addEventListener("blur", () => {
+      if (!keyInput.value && keyInput.dataset.apiKeySet === "1") setKeyState(true);
+    });
+    addRevealToggle({ keyInput, setKeyState, revealFn: "app:revealAiApiKey", valueKey: "apiKey", label: "ChatGPT API key" });
+
+    const loadSettings = async () => {
+      const reply = await ipcRenderer.invoke("app:getAiSettings").catch(() => null);
+      if (reply?.ok) {
+        const s = reply.settings || {};
+        modelInput.value = s.model || "gpt-4o-mini";
+        methodSelect.value = s.aiMethod || "api";
+        setKeyState(Boolean(s.apiKeySet));
+        keyInput.placeholder = "sk-…";
+      } else if (reply?.error) {
+        msg.textContent = friendlyError(reply.error);
+        msg.style.color = "var(--danger, #c0392b)";
+      }
+    };
+    await loadSettings();
+
+    aiPanel.querySelector(".bb-ai-save").addEventListener("click", async () => {
+      msg.textContent = "Saving…";
+      msg.style.color = "var(--muted, #767685)";
+      const patch = { model: modelInput.value.trim(), aiMethod: methodSelect.value };
+      if (keyInput.value.trim() && !keySet()) patch.apiKey = keyInput.value.trim();
+      const reply = await ipcRenderer.invoke("app:saveAiSettings", patch).catch(() => null);
+      if (reply?.ok) {
+        msg.textContent = "Saved.";
+        msg.style.color = "var(--ok, #12915f)";
+        await loadSettings();
+        showAiPanel(false);
+      } else {
+        msg.textContent = friendlyError(reply?.error) || "Couldn't save.";
+        msg.style.color = "var(--danger, #c0392b)";
+      }
+    });
+    aiPanel.querySelector(".bb-ai-test").addEventListener("click", async () => {
+      msg.textContent = "Testing…";
+      msg.style.color = "var(--muted, #767685)";
+      const body = {};
+      if (keyInput.value.trim() && !keySet()) body.apiKey = keyInput.value.trim();
+      if (modelInput.value.trim()) body.model = modelInput.value.trim();
+      const reply = await ipcRenderer.invoke("app:testAiSettings", body).catch(() => null);
+      msg.textContent = reply?.ok ? "Connected." : friendlyError(reply?.error) || "Test failed.";
+      msg.style.color = reply?.ok ? "var(--ok, #12915f)" : "var(--danger, #c0392b)";
+    });
+  }
+
+  function showAiPanel(open) {
+    aiButton.setAttribute("aria-expanded", String(open));
+    if (!open) {
+      setPanelVisible(aiPanel, open);
+      return;
+    }
+    for (const [panelId, panelButton] of [["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
+      const panel = document.getElementById(panelId);
+      if (panel && !panel.hidden) document.getElementById(panelButton)?.click();
+    }
+    showLinkPanel(false);
+    showOctoPanel(false);
+    showServerPanel(false);
+    fillAiPanel();
+    setPanelVisible(aiPanel, open);
+  }
+
+  aiButton.addEventListener("click", () => showAiPanel(aiPanel.hidden));
 
   // Bid profiles grouped by country, as a dropdown's options.
   function bidOptions(select, bidProfiles, current) {
@@ -1049,9 +1352,9 @@ function buildBar() {
   // typed and not yet saved survives a Load.
   function octoSettings(octo, draft = {}) {
     const form = document.createElement("div");
-    // The same two-column field-row every other settings panel uses (see
-    // #gptApiFields in sidepanel.html) — each field its own label-over-input
-    // column, not the plain inline pairing this form started with.
+    // The same two-column field-row every other settings panel uses — each
+    // field its own label-over-input column, not the plain inline pairing
+    // this form started with.
     const row = (...children) => {
       const div = document.createElement("div");
       div.className = "field-row";
@@ -1074,6 +1377,30 @@ function buildBar() {
     token.spellcheck = false;
     token.placeholder = "From Octo's settings";
     token.value = draft.token ?? (octo.token || "");
+    token.style.flex = "1 1 auto";
+    token.style.minWidth = "0";
+
+    // Unlike the Server/ChatGPT admin keys (which the main process never
+    // sends back at all — see fillServerPanel/fillAiPanel's own masked-dots
+    // field, which can never be unmasked because there is nothing real to
+    // show), app:saveOcto's reply does carry the real token back to this
+    // renderer, so there is something real here worth letting the user
+    // reveal on demand rather than leaving it permanently unreadable.
+    const tokenToggle = document.createElement("button");
+    tokenToggle.type = "button";
+    tokenToggle.className = "icon-btn bb-octo-token-toggle";
+    tokenToggle.innerHTML = EYE_ICON;
+    tokenToggle.setAttribute("aria-label", "Show the Octo API token");
+    tokenToggle.addEventListener("click", () => {
+      const showing = token.type === "text";
+      token.type = showing ? "password" : "text";
+      tokenToggle.innerHTML = showing ? EYE_ICON : EYE_OFF_ICON;
+      tokenToggle.setAttribute("aria-label", `${showing ? "Show" : "Hide"} the Octo API token`);
+    });
+    const tokenRow = document.createElement("div");
+    tokenRow.className = "controls";
+    tokenRow.style.flexWrap = "nowrap";
+    tokenRow.append(token, tokenToggle);
 
     // The folders Octo's own API actually has for this token (loaded with
     // it, in app:octoRefresh) — picked from, the same plain dropdown as the
@@ -1095,7 +1422,9 @@ function buildBar() {
     // rather than a "— Select —" prompt.
     folders.value = savedNames[0] && names.includes(savedNames[0]) ? savedNames[0] : names[0] || "";
     const readFolders = () => folders.value;
-    row(field("Octo API token", token), field("Folder name", folders));
+    const tokenField = field("Octo API token", tokenRow);
+    tokenField.querySelector("label").htmlFor = token.id; // field() assumed a single input; tokenRow wraps two
+    row(tokenField, field("Folder name", folders));
 
     const button = (text, primary) => {
       const b = document.createElement("button");
@@ -1246,7 +1575,7 @@ function buildBar() {
     const rows = profileItems(choices);
     const head = linkPanel.querySelector(".lp-head");
     linkPanel.querySelectorAll(".lp-row").forEach((el) => el.remove());
-    linkPanel.querySelectorAll(".hint").forEach((el) => el.remove());
+    linkPanel.querySelectorAll(".hint:not(.lp-token-hint)").forEach((el) => el.remove());
     linkSelects.clear();
     if (!rows.length) {
       const msg = linkMessage("No browser profile has the connector extension paired yet — pair one from the connector-key button.");
@@ -1288,6 +1617,42 @@ function buildBar() {
       return;
     }
 
+    // Every extension install's own Server settings (Backend URL + this
+    // token) is what pairs it to this server in the first place — lives
+    // here, next to the profiles that pairing is actually for, rather than
+    // in the ChatGPT settings popover, which is about the key, not pairing.
+    // renderLinkRows (below) redraws the profile list by wiping every
+    // .lp-row/.hint and rebuilding them — this row must not match either
+    // class, or it gets deleted the moment the list refreshes (which it
+    // does right after this, on every fillLinkPanel/app:getProfiles push).
+    const tokenRow = document.createElement("div");
+    tokenRow.className = "lp-token-row";
+    tokenRow.innerHTML = `
+      <span class="field-label">Connector token</span>
+      <div class="controls">
+        <input type="text" readonly class="lp-token mono">
+        <button type="button" class="lp-token-copy" title="Copy" aria-label="Copy connector token">Copy</button>
+        <button type="button" class="lp-token-rotate" title="Rotate" aria-label="Rotate connector token">Rotate</button>
+      </div>`;
+    const tokenInput = tokenRow.querySelector(".lp-token");
+    ipcRenderer
+      .invoke("app:getExtToken")
+      .then((r) => (tokenInput.value = r?.ok ? r.token || "" : ""))
+      .catch(() => {});
+    tokenRow.querySelector(".lp-token-copy").addEventListener("click", async () => {
+      if (!tokenInput.value) return;
+      try {
+        await navigator.clipboard.writeText(tokenInput.value);
+      } catch {
+        /* clipboard unavailable — nothing to recover to here */
+      }
+    });
+    tokenRow.querySelector(".lp-token-rotate").addEventListener("click", async () => {
+      if (!confirm("Rotate the connector token? Every paired extension install will be disconnected until it is given the new one.")) return;
+      const r = await ipcRenderer.invoke("app:rotateExtToken").catch(() => null);
+      if (r?.ok) tokenInput.value = r.token || "";
+    });
+
     const head = document.createElement("div");
     head.className = "lp-head";
     for (const text of ["Browser profile", "Bid profile"]) {
@@ -1317,7 +1682,7 @@ function buildBar() {
     });
     actions.append(save);
 
-    linkPanel.replaceChildren(head);
+    linkPanel.replaceChildren(tokenRow, head);
     renderLinkRows(reply.profiles);
     linkPanel.append(actions);
   }
@@ -1325,7 +1690,7 @@ function buildBar() {
   // Same slide as the extension's own settings panels (sidepanel.js's
   // setPanelVisible, duplicated here since this script and that one never
   // share scope) — linkPanel carries the same .gpt-panel class, and so the
-  // same CSS transition, as gptPanel/userPanel/searchPanel.
+  // same CSS transition, as userPanel/searchPanel.
   function setPanelVisible(el, open) {
     if (open) {
       el.hidden = false;
@@ -1368,11 +1733,13 @@ function buildBar() {
       setPanelVisible(linkPanel, open);
       return;
     }
-    for (const [panelId, panelButton] of [["gptPanel", "openChatgpt"], ["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
+    for (const [panelId, panelButton] of [["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
       const panel = document.getElementById(panelId);
       if (panel && !panel.hidden) document.getElementById(panelButton)?.click();
     }
     showOctoPanel(false);
+    showServerPanel(false);
+    showAiPanel(false);
     fillLinkPanel();
     setPanelVisible(linkPanel, open);
   }
@@ -1411,11 +1778,13 @@ function buildBar() {
       setPanelVisible(octoPanel, open);
       return;
     }
-    for (const [panelId, panelButton] of [["gptPanel", "openChatgpt"], ["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
+    for (const [panelId, panelButton] of [["userPanel", "openUserSettings"], ["searchPanel", "openSearch"]]) {
       const panel = document.getElementById(panelId);
       if (panel && !panel.hidden) document.getElementById(panelButton)?.click();
     }
     showLinkPanel(false);
+    showServerPanel(false);
+    showAiPanel(false);
     fillOctoPanel();
     setPanelVisible(octoPanel, open);
   }
@@ -1574,6 +1943,12 @@ function buildBar() {
   function applyChoices(s) {
     const keep = chosen && s.choices.some((c) => c.id === chosen) ? chosen : s.choice;
     fillChoices(s.choices, keep);
+    // fillChoices only redraws the bar's own circles — the Browser Profile
+    // panel's list (renderLinkRows) otherwise went stale the instant it was
+    // left open across a reconnect: the bar would show a profile green and
+    // connected while the panel below it still said "nothing paired yet"
+    // from whenever it was last drawn.
+    if (!linkPanel.hidden) renderLinkRows();
   }
   setInterval(() => {
     ipcRenderer.invoke("app:scan").then(applyChoices);
@@ -1711,7 +2086,7 @@ function injectSplashStyle() {
 
 // What each readiness key opens, in the bar built by buildBar() (always run
 // before either gate can show — see onPanelReady and pick(), below).
-const READINESS_OPEN_FOR = { user: ".bb-user", gpt: ".bb-gpt", link: ".bb-link", extension: ".bb-link" };
+const READINESS_OPEN_FOR = { user: ".bb-user", link: ".bb-link", extension: ".bb-link" };
 
 // One splash shell, driven by whichever progress/readiness channel names are
 // passed in — loadProgress/readiness for the startup gate (app:state), or

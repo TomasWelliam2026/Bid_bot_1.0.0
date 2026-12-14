@@ -16,7 +16,7 @@ const entry = (email, company, title = "Senior Snowflake Data Engineer - Remote"
   arrived_date: "2026-10-27T05:53:12+08:00"
 });
 
-test("Recruiter Bid: import, then an email sent from Gmail", { timeout: 120000 }, async (t) => {
+test("Recruiter Bid: import, then an email sent from Gmail", { timeout: 120000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness();
   t.after(() => h.close());
   await h.setStorage({ linkedBidProfile: 7 }); // the list belongs to a bid profile

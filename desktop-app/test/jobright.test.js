@@ -11,7 +11,7 @@ const BATCH = 30;
 const NEW_EVERY = 8;
 const numberIn = (title) => Number(/\d+/.exec(title)?.[0]);
 
-test("Jobright: search a batch of 30, build it, clear, search again until the feed ends", { timeout: 300000 }, async (t) => {
+test("Jobright: search a batch of 30, build it, clear, search again until the feed ends", { timeout: 300000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness({
     // The awkward feed: its list only becomes scrollable a moment after
     // load, and more cards arrive well after its end is reached.

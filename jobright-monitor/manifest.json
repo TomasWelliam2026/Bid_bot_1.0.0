@@ -12,6 +12,7 @@
     "https://*.jobright.ai/*",
     "https://www.dice.com/*",
     "https://www.glassdoor.com/*",
+    "https://www.glassdoor.ca/*",
     "https://www.ziprecruiter.com/*",
     "https://*.indeed.com/*",
     "https://himalayas.app/*",
@@ -56,7 +57,7 @@
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://www.glassdoor.com/*"],
+      "matches": ["https://www.glassdoor.com/*", "https://www.glassdoor.ca/*"],
       "js": ["content-glassdoor.js"],
       "run_at": "document_idle"
     },

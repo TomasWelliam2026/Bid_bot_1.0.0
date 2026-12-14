@@ -15,7 +15,6 @@
 // here.
 
 const { execFile } = require("node:child_process");
-const { readDebugEndpoint } = require("./running-browsers");
 
 const OCTO_API = "http://127.0.0.1:58888";
 const API_TIMEOUT_MS = 3000;
@@ -62,13 +61,9 @@ async function listOctoProfiles({ api = OCTO_API } = {}) {
   return Promise.all(
     active.map(async (p) => {
       const proc = info.get(p.browser_pid) || {};
-      const dir = dataDirOf(proc.CommandLine);
-      // Started through the Local API with a port, or switched on by hand.
-      const wsEndpoint = p.ws_endpoint || (dir ? (await readDebugEndpoint(dir))?.wsEndpoint : null) || null;
       return {
         uuid: p.uuid,
-        name: String(proc.Title || "").replace(/ - Octium$/, "") || `Profile ${String(p.uuid).slice(0, 6)}`,
-        wsEndpoint
+        name: String(proc.Title || "").replace(/ - Octium$/, "") || `Profile ${String(p.uuid).slice(0, 6)}`
       };
     })
   );

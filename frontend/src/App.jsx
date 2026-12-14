@@ -217,7 +217,6 @@ export default function App() {
             >
               ⤓
             </button>
-
             <div className="popover sheet" role="dialog" aria-label="Sheet sync" hidden={panel !== 'sheet'}>
               {activeUser ? (
                 <SheetSettings

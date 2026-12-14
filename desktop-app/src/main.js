@@ -1,25 +1,22 @@
 // Bid Bot for Windows.
 //
-// One always-on-top, resizable window, shown from a tray icon, running the extension's own side panel
-// page. The extension's background.js runs here in the main process, and
-// every browser action it takes goes to Google Chrome through the Chrome
-// DevTools MCP server. The bar along the top of the window picks which
-// Chrome to drive and connects to it; Start in the panel then works as it
-// does in the extension.
+// One always-on-top, resizable window, shown from a tray icon, running the
+// extension's own side panel page. Every browser profile this app drives is
+// a real, installed copy of the extension, paired with the backend server
+// (see backend/src/ext-link-server.js) — this app never opens a browser
+// connection of its own; it only ever drives an already-paired extension
+// through the backend's own control-relay endpoint (see server-ext-link.js).
+// The bar along the top of the window lists every profile paired that way
+// and picks which one is driving the panel.
 
 const path = require("node:path");
 const fs = require("node:fs");
 const { pathToFileURL } = require("node:url");
 const { execFile } = require("node:child_process");
 const { app, BrowserWindow, ipcMain, protocol, net, shell, safeStorage, screen, Tray, Menu, nativeImage } = require("electron");
-const { findChromes } = require("./chrome-finder");
-const { findRunningBrowsers, openDebugSetting, profileArgs } = require("./running-browsers");
-const { importFromExtension: importExt } = require("./extension-import");
-const { createEngineInstance, createExtEngineInstance, storageFileFor } = require("./engine");
-const { createExtServer } = require("./ext-server");
+const { createServerExtEngineInstance } = require("./engine");
 const bidProfiles = require("./bid-profiles");
 const { listOctoProfiles, listFolderProfiles, listAllFolders } = require("./octo-profiles");
-const { EXT_ORIGIN } = require("./chrome-api");
 const { pinToAllVirtualDesktops } = require("./virtual-desktop");
 
 // The extension sits beside this app in the repo; a packaged build carries a
@@ -32,10 +29,14 @@ const DATA_DIR = app.getPath("userData");
 const SETTINGS_FILE = path.join(DATA_DIR, "app-settings.json");
 const LOG_FILE = path.join(DATA_DIR, "app.log");
 
+// The panel page is served from this origin (see protocol.handle("app", ...)
+// below), rather than file://.
+const EXT_ORIGIN = "app://ext/";
+
 // Everything the main process prints — background.js logs every OpenAI
-// request, the MCP server its own messages — goes to a file, never to stdout.
-// A window app launched from a pipe nobody reads any more would otherwise
-// block on its first console.log and freeze.
+// request — goes to a file, never to stdout. A window app launched from a
+// pipe nobody reads any more would otherwise block on its first console.log
+// and freeze.
 function installFileLog() {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   // One run's worth: the previous run's log is kept as app.old.log.
@@ -48,7 +49,12 @@ function installFileLog() {
     console[level] = (...args) => out.write(`${new Date().toISOString()} ${level.toUpperCase()} ${format(...args)}\n`);
   }
 }
-const CUSTOM_ID = "custom";
+
+// Every profile this app can drive is an "extsrv:" choice (see extChoice()
+// below) — paired with the backend, not with this app directly.
+function isExtChoiceId(choiceId) {
+  return typeof choiceId === "string" && choiceId.startsWith("extsrv:");
+}
 
 // Only one copy: a second launch brings the first one forward.
 if (!app.requestSingleInstanceLock()) {
@@ -57,7 +63,6 @@ if (!app.requestSingleInstanceLock()) {
 }
 installFileLog();
 
-// The panel page is served from app://ext/, a real origin, rather than file://.
 protocol.registerSchemesAsPrivileged([
   { scheme: "app", privileges: { standard: true, secure: true, supportFetchAPI: true } }
 ]);
@@ -89,97 +94,78 @@ function saveSettings(patch) {
   fs.writeFileSync(SETTINGS_FILE, JSON.stringify(settings, null, 2));
 }
 
-// The local WebSocket server a real, installed copy of the extension connects
-// to from inside whatever browser profile it's running in — one connection
-// per profile, self-identified, no CDP/"Allow remote debugging?" involved.
-// Its roster is merged into browserChoices() below (extChoices()) alongside
-// the CDP-attach choices, so the bar shows both kinds side by side.
-const EXT_PORT = 38417;
 let pushChoicesIfReady = () => {}; // reassigned once pushChoices() exists, inside app.whenReady
-// graceMs well past bridge.js's own worst-case reconnect gap — its keep-alive
-// alarm only fires once a minute (chrome.alarms' own floor), so a profile
-// whose Manifest V3 service worker Chrome tore down for being idle can take
-// close to 60s to reconnect on its own, even though its browser was never
-// actually closed. The default (6s) only covered a quick worker restart, so
-// a genuinely still-open profile's circle was flickering away and back
-// during every ordinary idle-teardown cycle — this keeps it steady through
-// that gap, same as before profiles that fell out of the roster started
-// disappearing from the bar instead of just showing an error.
-const extServer = createExtServer({ port: EXT_PORT, getSettings: () => settings, saveSettings, log: console.log, graceMs: 90000 });
-// Remembered so a paired profile's circle never disappears from the bar
-// just because its socket happens to be down right now — a Manifest V3
-// service worker is Chrome's to kill and restart whenever it judges the
-// extension idle (the keep-alive in bridge.js narrows the gap but can't
-// close it completely: nothing resurrects a worker whose profile's side
-// panel is closed faster than the once-a-minute alarm chrome.alarms
-// enforces). extChoices() below shows every name here, live or not — a
-// circle's own ready/offline state (not its presence) is all the roster
-// should ever still control.
-extServer.on("roster", (entries) => {
-  const known = { ...(settings.pairedProfiles || {}) };
-  for (const e of entries) known[e.installId] = { name: e.name };
-  saveSettings({ pairedProfiles: known });
-  pushChoicesIfReady();
-});
 
-// The browser picker offers two kinds of choice:
-//
-//   Running now — every browser open on this PC, named by its open profiles,
-//     connected to as it is. Possible once its remote debugging is on.
-//   Start a new browser — a Chrome the app launches itself, on a profile of
-//     its own kept between runs (Chrome does not let a launched-for-debugging
-//     browser use the profile you use every day), or a chrome.exe picked by
-//     hand.
+// The backend server's own URL/admin key -- what pollServerRoster() and
+// createServerExtEngineInstance use to reach and control any extsrv:
+// profile.
+function serverAdminKey() {
+  try {
+    return settings.serverAdminKey ? safeStorage.decryptString(Buffer.from(settings.serverAdminKey, "base64")) : "";
+  } catch {
+    return "";
+  }
+}
+function serverHeaders() {
+  const key = serverAdminKey();
+  return key ? { "x-api-key": key } : {};
+}
+let serverRosterLive = new Map(); // installId -> { installId, name, connectedAt }
+// The Server popover's own "is this actually working" line — pollServerRoster
+// used to fail completely silently (a wrong admin key or an unreachable URL
+// looked identical to "nothing paired yet"), which made the one setting most
+// likely to be typo'd the hardest to debug. null once a poll succeeds.
+let serverRosterError = null;
+async function pollServerRoster() {
+  const url = String(settings.serverUrl || "").trim().replace(/\/+$/, "");
+  if (!url) {
+    serverRosterError = null;
+    if (serverRosterLive.size) {
+      serverRosterLive = new Map();
+      pushChoicesIfReady();
+    }
+    return;
+  }
+  try {
+    const res = await fetch(`${url}/api/admin/extensions`, { headers: serverHeaders() });
+    const data = await res.json().catch(() => ({}));
+    if (!data?.ok) {
+      serverRosterError = res.status === 401 ? "the admin key does not match the server" : data?.error || `HTTP ${res.status}`;
+      return;
+    }
+    serverRosterError = null;
+    const known = { ...(settings.serverPairedProfiles || {}) };
+    for (const e of data.extensions || []) known[e.installId] = { name: e.name };
+    saveSettings({ serverPairedProfiles: known });
+    serverRosterLive = new Map((data.extensions || []).map((e) => [e.installId, e]));
+    pushChoicesIfReady();
+  } catch (err) {
+    // Server unreachable right now -- already-known pairings
+    // (settings.serverPairedProfiles) still show in the bar, same as any
+    // other profile whose connection happens to be down.
+    serverRosterError = `could not reach ${url} — ${err?.message || err}`;
+  }
+}
+setInterval(() => pollServerRoster(), 5000);
+pollServerRoster().catch(() => {});
 
-let running = []; // the last scan of running browsers
-let installed = findChromes(); // the Chromes on this PC, refreshed with every scan
+let octoProfiles = []; // Octo Browser profiles running now
+let octoReady = null; // the profiles in the folders named; null: none are named
 let scanning = null;
 
-// One look at the PC: what is running, and what is installed — a running
-// chrome.exe counts as installed wherever it was started from. Never
-// connects anything by itself — only ever refreshes what browserChoices()
-// has to offer.
+// Refreshes what Octo Browser has open right now, for extChoice()'s own
+// Octo-name matching below. Never connects anything by itself.
 function scanRunning() {
   if (!scanning) {
-    scanning = Promise.all([findRunningBrowsers({ ownDataDir: path.join(DATA_DIR, "chrome-profiles") }), listOctoProfiles()])
-      .then(([list, octo]) => {
-        running = list;
+    scanning = listOctoProfiles()
+      .then((octo) => {
         octoProfiles = octo;
-        installed = findChromes(list.map((r) => r.exe).filter((exe) => /chrome\.exe$/i.test(exe)));
-        return list;
+        return octo;
       })
-      .catch(() => running)
+      .catch(() => octoProfiles)
       .finally(() => (scanning = null));
   }
   return scanning;
-}
-
-let octoProfiles = []; // running now
-let octoReady = null; // the profiles in the folders named; null: none are named
-
-// The one profile picked to work in, per running browser — kept while that
-// profile still exists in it.
-function chosenProfile(r) {
-  const dir = settings.profiles?.[r.id];
-  return r.profiles.find((p) => p.dir === dir) || null;
-}
-
-function runningChoice(r) {
-  const open = r.openProfiles;
-  const who = r.ownedByApp ? "Bid Bot's profile" : open.length ? open.join(", ") : "no window open";
-  return {
-    id: r.id,
-    group: "running",
-    label: `${r.browser}${r.folder && !r.ownedByApp ? ` (${r.folder})` : ""} · ${who}${r.debug ? "" : " · debugging off"}`,
-    detail: `${r.userDataDir}\nProfiles: ${r.profiles.map((p) => `${p.name}${p.open ? " (open)" : ""}`).join(", ")}`,
-    mode: "attach",
-    browser: r.browser,
-    profiles: r.profiles,
-    openProfiles: open,
-    debug: r.debug,
-    profile: chosenProfile(r),
-    running: r
-  };
 }
 
 // The Octo API token is kept encrypted on disk. The panel shows it in a
@@ -217,70 +203,26 @@ async function refreshOctoFolders() {
   }
 }
 
-// An Octo Browser profile. The app connects only to one already open, with its
-// remote debugging on (see octo-profiles.js); one in the folders named but not
-// running is listed, to be started in Octo Browser.
-function octoChoice({ uuid, name, wsEndpoint, closed = false }) {
-  const profile = { dir: uuid, name, open: true };
-  return {
-    id: `octo:${uuid}`,
-    group: "running",
-    label: `Octo Browser · ${name}`,
-    detail: uuid,
-    mode: "attach",
-    octo: true,
-    closed,
-    browser: "Octo Browser",
-    profiles: [profile],
-    openProfiles: [name],
-    debug: wsEndpoint ? { wsEndpoint } : null,
-    profile
-  };
+function normalizedName(name) {
+  return String(name || "").trim().toLowerCase();
 }
 
-function octoChoices() {
-  if (octoReady) {
-    return octoReady.map((p) => {
-      const running = octoProfiles.find((r) => r.uuid === p.uuid);
-      return octoChoice(running ? { ...running, name: p.name } : { ...p, closed: true });
-    });
-  }
-  return octoProfiles.map(octoChoice);
-}
-
-// One connected extension-mode profile, as a UI "choice" — the same shape
-// octoChoice() builds, dir included: there is no OS-profile sub-split for
-// one of these (one installId is already exactly one profile), so, exactly
-// as octoChoice() uses the Octo profile's uuid for both id and dir, this
-// uses installId for both.
+// One connected extension-mode profile, as a UI "choice".
 function extChoice({ installId, name, online }) {
   const profile = { dir: installId, name, open: true };
   // A connector-paired profile carries no word of which real browser it's
-  // running in — unlike a CDP/octoChoice() pick, there is no debug-port
-  // handshake to read a browser name off. The best signal available is
-  // Octo Browser's own live profile list (already polled for the CDP path):
-  // if a currently-open Octo profile has this exact name, this is almost
-  // certainly that same profile, now reached through its installed
-  // extension instead. Matching a currently-running Octo profile by name is
-  // the precise signal, but Octo Browser may not even be open right now —
-  // the user's own name for the pairing ("Octo_Sisu") is the fallback, since
-  // naming it that way is the one other place this information could come
-  // from at all today.
-  //
-  // This is the SAME `.octo` flag a real Octo/CDP choice carries, on
-  // purpose: an Octo profile reached through its own installed extension
-  // still has Octo Browser's own limits (no Auto, Catch Job only) — the
-  // choice of transport (CDP vs extension) doesn't change what Octo itself
-  // can do. Every other read of `.octo` below is CDP-connect-specific
-  // (enableDebug's wsEndpoint wait) and is unreachable for an ext choice
-  // regardless (ext choices always have `.debug` already true), so this is
-  // safe to share rather than needing its own separate flag.
+  // running in. The best signal available is Octo Browser's own live
+  // profile list (scanRunning() above): if a currently-open Octo profile has
+  // this exact name, this is almost certainly that same profile, reached
+  // through its installed extension — an Octo profile still has Octo
+  // Browser's own limits (no Auto, Catch Job only) regardless of which
+  // transport reaches it.
   const octo = octoProfiles.some((p) => normalizedName(p.name) === normalizedName(name)) || /octo/i.test(name);
   return {
-    id: `ext:${installId}`,
+    id: `extsrv:${installId}`,
     group: "running",
     label: `Extension · ${name}`,
-    detail: online ? `connected over the extension bridge · ${installId}` : `paired, not connected right now · ${installId}`,
+    detail: online ? `connected through the backend server · ${installId}` : `paired, not connected right now · ${installId}`,
     mode: "attach",
     ext: true,
     online,
@@ -293,166 +235,37 @@ function extChoice({ installId, name, online }) {
   };
 }
 
-// Every profile ever successfully paired (settings.pairedProfiles), not just
-// the ones whose socket happens to be open this instant — see the comment
-// on extServer.on("roster", ...) above for why presence must not depend on
-// that.
-// `known` (settings.pairedProfiles), not the live roster, decides the order:
-// it is written once per installId and never reordered after (see
-// extServer.on("roster", ...)), so it is exactly "the order profiles were
-// first paired in" — the live roster's own Map order, by contrast, is
-// connection order, which reshuffles on every app restart (whichever
-// extension happens to reconnect first lands first) and any time a profile
-// drops long enough to fall out of the roster and get re-added. A brand new
-// pairing (live but not yet in `known`) is appended after every already-known
+// Every profile the backend server knows about (settings.serverPairedProfiles),
+// not just the ones its own roster currently reports connected — a profile's
+// circle must never disappear from the bar just because its connection
+// happens to be down right now. `known` decides the order (first paired,
+// first shown); a brand-new pairing is appended after every already-known
 // one, in the order it showed up.
 function extChoices() {
-  const live = new Map(extServer.rosterEntries().map((r) => [r.installId, r]));
-  const known = settings.pairedProfiles || {};
-  const ids = new Set([...Object.keys(known), ...live.keys()]);
+  const known = settings.serverPairedProfiles || {};
+  const ids = new Set([...Object.keys(known), ...serverRosterLive.keys()]);
   return [...ids].map((installId) => {
-    const r = live.get(installId);
+    const r = serverRosterLive.get(installId);
     return extChoice({ installId, name: r?.name || known[installId]?.name || installId, online: !!r });
   });
 }
 
-// The names of every profile already reachable through the connector
-// extension (lower-cased, trimmed — the only thing a CDP/Octo profile and
-// its extension pairing share, since the user types both by hand). Once a
-// profile's name is here, the app must never offer or use CDP for it — see
-// excludePaired().
-function extPairedNames() {
-  const names = extChoices().map((c) => c.profile.name);
-  return new Set(names.map((n) => String(n || "").trim().toLowerCase()));
-}
-
-function normalizedName(name) {
-  return String(name || "").trim().toLowerCase();
-}
-
-// Strips any profile already reachable through the connector extension out
-// of a CDP or Octo Browser choice — "the bot app must control the browser
-// profile exclusively through the extension" means a profile that has the
-// extension paired must never again be pickable (or auto-connected) over
-// CDP, even though CDP would still technically work for it.
-function excludePaired(choice, pairedNames) {
-  if (!pairedNames.size) return choice;
-  const profiles = (choice.profiles || []).filter((p) => !pairedNames.has(normalizedName(p.name)));
-  if (profiles.length === (choice.profiles || []).length) return choice; // nothing of this choice is paired
-  const openProfiles = (choice.openProfiles || []).filter((n) => !pairedNames.has(normalizedName(n)));
-  const profile = choice.profile && pairedNames.has(normalizedName(choice.profile.name)) ? null : choice.profile;
-  return { ...choice, profiles, openProfiles, profile };
-}
-
 function browserChoices() {
-  // A Chrome installed for this Windows user only is offered only when there
-  // is no Chrome installed for the whole computer: it is usually an old copy
-  // left behind beside the one actually kept up to date.
-  const forEveryone = installed.filter((c) => !/:user\b/.test(c.id));
-  const offered = forEveryone.length ? forEveryone : installed;
-  const starts = offered.map((c) => ({
-    id: c.id,
-    group: "start",
-    label: `${c.label}${c.version ? ` ${c.version.split(".")[0]}` : ""} — new window, Bid Bot's profile`,
-    detail: c.exe,
-    mode: "launch",
-    exe: c.exe
-  }));
-  if (settings.customExe) {
-    starts.push({ id: CUSTOM_ID, group: "start", label: `Custom: ${path.basename(path.dirname(path.dirname(settings.customExe)))}`, detail: settings.customExe, mode: "launch", exe: settings.customExe });
-  }
-  const pairedNames = extPairedNames();
-  const cdpRunning = running.map(runningChoice).map((c) => excludePaired(c, pairedNames));
-  const octo = octoChoices().map((c) => excludePaired(c, pairedNames));
-  return [...cdpRunning, ...octo, ...extChoices(), ...starts];
+  return extChoices();
 }
 
-// The choice still offered under the saved id; a running browser that has
-// since closed falls back to starting a new Chrome. If the saved pick is a
-// CDP profile that has since been paired with the connector extension
-// (excludePaired above cleared its `.profile`), follow it to its extension
-// choice instead of silently falling back to a blank CDP pick — the app
-// must never fall back to CDP for a profile that is reachable through the
-// extension.
+// The choice still offered under the saved id; a pairing that has since been
+// removed falls back to the first offered.
 function currentChoice() {
   const choices = browserChoices();
-  const remembered = choices.find((c) => c.id === settings.browserId);
-  if (remembered && remembered.mode === "attach" && !remembered.ext && !remembered.profile) {
-    const dir = settings.profiles?.[remembered.id];
-    const rawName = running.find((r) => r.id === remembered.id)?.profiles.find((p) => p.dir === dir)?.name;
-    const redirected = rawName && choices.find((c) => c.ext && normalizedName(c.profile?.name) === normalizedName(rawName));
-    if (redirected) return redirected;
-  }
-  return (
-    remembered ||
-    choices.find((c) => c.mode === "launch") ||
-    choices[0]
-  );
-}
-
-class DebugOffError extends Error {}
-class NoProfileError extends Error {}
-
-// `profileOverride` lets connect-profile (below) connect a specific profile
-// of a running browser that has several — choice.profile is only ever the
-// one profile settings.profiles remembers for that browser id, the one the
-// single-select bar drives, so a second profile connected alongside it via
-// the multi-profile panel needs its own explicit profile here instead.
-function connectOptions(choice, profileOverride) {
-  // ExtLink.connect() ignores its argument entirely — the socket is already
-  // open (or it isn't) the moment that profile's browser is; there is
-  // nothing here to attach to the way wsEndpoint is for CDP.
-  if (choice.ext) return { mode: "ext" };
-  if (choice.octo) {
-    if (!choice.debug) throw new DebugOffError(`${choice.profile.name} has no debug port`);
-    return {
-      mode: "attach",
-      wsEndpoint: choice.debug.wsEndpoint,
-      label: choice.label,
-      profile: { dir: choice.profile.dir, name: choice.profile.name, catchOnly: true }
-    };
-  }
-  if (choice.mode === "attach") {
-    if (!choice.debug) {
-      throw new DebugOffError(`remote debugging is off in ${choice.browser} — click "Turn on debugging"`);
-    }
-    const profile = profileOverride || choice.profile;
-    // One profile, picked by name: every tab the app opens goes into it, and
-    // it works with no other tab.
-    if (!profile) {
-      throw new NoProfileError(`pick the ${choice.browser} profile to work in`);
-    }
-    return {
-      mode: "attach",
-      wsEndpoint: choice.debug.wsEndpoint,
-      label: `${choice.browser} · ${profile.name}`,
-      profile: {
-        dir: profile.dir,
-        name: profile.name,
-        exe: choice.running.exe,
-        args: profileArgs(choice.running, profile.dir)
-      }
-    };
-  }
-  const profileName = choice.id.replace(/[^a-z0-9-]+/gi, "-");
-  return {
-    mode: "launch",
-    exe: choice.exe,
-    userDataDir: path.join(DATA_DIR, "chrome-profiles", profileName),
-    label: choice.label
-  };
+  return choices.find((c) => c.id === settings.browserId) || choices[0];
 }
 
 // A profile's full identity for connect-profile/disconnect-profile and the
-// engines Map: a running browser's choice id alone is not enough — one
-// browser can have several OS profiles (General, Sondhey, …), all sharing
-// that same choice id, and the single-select bar's own single "picked"
-// profile for it (settings.profiles[id]) is not what a second profile
-// connected alongside it should use. So a profile from the multi-profile
-// panel is keyed "<choice id>\u0001<profile dir>" (the same key the bar's
-// own circles already compute per profile — see preload.js's keyOf); the
-// bar itself still only ever passes the bare choice id, which resolves to
-// whatever profile it has picked, exactly as before.
+// engines Map: a key is "<choice id>\u0001<profile dir>" when a second
+// profile is connected alongside the one picked in the bar (see preload.js's
+// keyOf); the bar itself still only ever passes the bare choice id, which
+// resolves to whatever profile it has picked, exactly as before.
 const PROFILE_SEP = "\u0001";
 function parseProfileKey(key) {
   const i = String(key).indexOf(PROFILE_SEP);
@@ -469,11 +282,8 @@ function resolveProfile(key) {
 // The bar's own pick (currentEngine(), connectChosen) resolves to this same
 // key a multi-profile panel connection for that exact profile would use —
 // so picking, in the bar, a profile already connected via the panel (or
-// vice versa) reuses that one engine instead of opening a second,
-// redundant connection to the same browser (and so, for an attach-mode
-// browser, asking Chrome's own "Allow remote debugging?" a second time for
-// no reason — that dialog is per connection attempt, not remembered across
-// separate ones, even to the same browser).
+// vice versa) reuses that one engine instead of opening a second, redundant
+// connection to the same profile.
 function primaryEngineKey() {
   const c = currentChoice();
   if (!c) return null;
@@ -485,33 +295,13 @@ function primaryEngineKey() {
 // ---------------------------------------------------------------------------
 
 let win = null;
-// One engine instance per connected profile — each with its own McpBrowser
-// (its own chrome-devtools-mcp subprocess) and its own vm-isolated run of
-// background.js (see engine.js). Most of the app still only ever talks to
-// "the" engine: whichever profile is picked in the bar (currentEngine()),
-// kept for back-compat with the single-profile flow. connect-profile /
-// disconnect-profile (below) can also bring up or tear down any other
-// profile's engine independently, so several can be connected at once.
+// One engine instance per connected profile. Most of the app still only ever
+// talks to "the" engine: whichever profile is picked in the bar
+// (currentEngine()), kept for back-compat with the single-profile flow.
+// connect-profile / disconnect-profile (below) can also bring up or tear
+// down any other profile's engine independently, so several can be
+// connected at once.
 const engines = new Map();
-
-// installId -> AbortController for that profile's in-flight RESOLVE_WRITER
-// appRequest, if any — Stop (both the fire-and-forget one when the bar moves
-// off a profile and the explicit one in disconnectProfile) only ever told
-// the extension's own run to stop; this app's own collector lookup kept
-// running orphaned in the background with nothing to cancel it. This is that
-// cancellation.
-const pendingGenerateChat = new Map();
-// A separate map, not reused from pendingGenerateChat above: the feed's own
-// generateResume() sends its own RESOLVE_WRITER appRequest for the same
-// installId while a Manual Generate for that same profile can independently
-// be in flight (Manual has always been usable while a feed run streams) —
-// sharing one map would let either one clobber the other's controller, so
-// Stop (and GENERATE_MANUAL's single-flight guard) need their own.
-const pendingManualGenerate = new Map();
-function stopGenerateChatFor(installId) {
-  pendingGenerateChat.get(installId)?.abort();
-  pendingManualGenerate.get(installId)?.abort();
-}
 
 function wireEngine(eng) {
   eng.browser.on("status", () => pushStatus(eng.id));
@@ -520,7 +310,37 @@ function wireEngine(eng) {
   return eng;
 }
 
+// Before anything is paired with the server (a fresh install, or the server
+// settings not filled in yet), browserChoices() is empty, so there is no id
+// for currentEngine()/startup to resolve to — this stands in rather than
+// letting every caller that expects "an engine" crash on a null id.
+function nullEngine() {
+  return {
+    id: null,
+    browser: {
+      state: "disconnected",
+      status: () => ({ state: "disconnected", error: "no extension is paired with the server yet", tabs: [], browser: null, profile: null, octo: false }),
+      on: () => {},
+      connect: async () => {
+        throw new Error("no extension is paired with the server yet — pair one from its side panel, then pick it in the bar");
+      },
+      disconnect: async () => {},
+      retarget: async () => ({})
+    },
+    api: {
+      chrome: { storage: { local: null } },
+      fromPanel: async () => {
+        throw new Error("no extension is paired with the server yet — pair one from its side panel, then pick it in the bar");
+      },
+      toBrowserUrl: (url) => url
+    },
+    context: null,
+    dispose: () => Promise.resolve()
+  };
+}
+
 function ensureEngine(id) {
+  if (id == null) return nullEngine();
   if (!engines.has(id)) {
     // Mutable, not the `id` parameter directly: renameEngineKey (below)
     // changes which key this engine is known by — when the bar switches to
@@ -542,35 +362,23 @@ function ensureEngine(id) {
     };
 
     const { choiceId } = parseProfileKey(id);
-    const eng = choiceId.startsWith("ext:")
-      ? createExtEngineInstance({
-          id,
-          extServer,
-          installId: choiceId.slice("ext:".length),
-          label: resolveProfile(id).profile?.name || choiceId,
-          // A live getter, not a value computed once here: this engine is
-          // created once and kept (ensureEngine never recreates an existing
-          // key), but whether this profile counts as Octo can depend on
-          // Octo Browser's own live profile list, which this engine's own
-          // status() is asked about on every status push, not just at
-          // creation — a value frozen at creation time could disagree with
-          // the bar's own (always freshly computed) icon forever after.
-          getOcto: () => !!resolveProfile(currentId).choice?.octo,
-          toPanel
-        })
-      : createEngineInstance({
-          id,
-          extensionDir: EXTENSION_DIR,
-          dataDir: DATA_DIR,
-          log: (line) => console.log(line),
-          toPanel,
-          onBadge: (text) => {
-            if (currentId !== primaryEngineKey()) return;
-            win?.setTitle(text ? `Valiant Sisu Bid Bot · ${text} jobs` : "Valiant Sisu Bid Bot");
-          },
-          // A Start pressed before Connect uses the browser picked in the bar.
-          ensureConnected: () => connectProfile(currentId)
-        });
+    if (!choiceId.startsWith("extsrv:")) throw new Error(`unknown profile kind: ${choiceId}`);
+    const eng = createServerExtEngineInstance({
+      id,
+      serverUrl: settings.serverUrl,
+      adminKey: serverAdminKey(),
+      installId: choiceId.slice("extsrv:".length),
+      label: resolveProfile(id).profile?.name || choiceId,
+      // A live getter, not a value computed once here: this engine is
+      // created once and kept (ensureEngine never recreates an existing
+      // key), but whether this profile counts as Octo can depend on Octo
+      // Browser's own live profile list, which this engine's own status()
+      // is asked about on every status push, not just at creation — a value
+      // frozen at creation time could disagree with the bar's own (always
+      // freshly computed) icon forever after.
+      getOcto: () => !!resolveProfile(currentId).choice?.octo,
+      toPanel
+    });
     eng.setKey = (newId) => {
       currentId = newId;
       eng.id = newId;
@@ -582,12 +390,9 @@ function ensureEngine(id) {
 
 // Moves an already-connected engine to a new Map key, in place — used when
 // the bar switches to a different profile of the browser it is already
-// connected to (see app:chooseProfile): the McpBrowser connection itself
-// is retargeted to the new profile rather than disconnected and reopened,
-// so this only ever renames where it lives in `engines`, never recreates
-// it. Without this, every callback the engine was built with (toPanel,
-// onBadge, ensureConnected — see ensureEngine) would keep answering to its
-// old key forever.
+// connected to (see app:chooseProfile). Without this, every callback the
+// engine was built with (toPanel, onBadge — see ensureEngine) would keep
+// answering to its old key forever.
 function renameEngineKey(oldKey, newKey) {
   const eng = engines.get(oldKey);
   if (!eng || oldKey === newKey) return eng;
@@ -992,11 +797,11 @@ function pushStatus(id) {
   sendToWindow("app:profileStatus", { profileId: id, ...status });
   // The bar's single status line still only ever shows the picked profile.
   if (id === primaryEngineKey()) {
-    sendToWindow("app:status", { ...status, note: importNote, choice: currentChoice().id, alwaysOnTop: settings.alwaysOnTop !== false });
+    sendToWindow("app:status", { ...status, note: importNote, choice: currentChoice()?.id ?? null, alwaysOnTop: settings.alwaysOnTop !== false });
   }
 }
 
-let importNote = null; // what was copied from the extension on connecting
+let importNote = null; // kept for the renderer's existing status shape; nothing sets it anymore
 
 // ---------------------------------------------------------------------------
 // Start-up
@@ -1031,8 +836,6 @@ app.whenReady().then(async () => {
 
   ensureEngine(primaryEngineKey());
 
-  // A running browser is looked at again just before it is connected to: its
-  // debugging address changes every time it restarts.
   async function connectChosen() {
     return connectProfile(primaryEngineKey());
   }
@@ -1041,32 +844,27 @@ app.whenReady().then(async () => {
   // (connectChosen, above) or, for a second/third profile connected
   // alongside it, whichever id connect-profile was given. Independent of
   // whatever else is connected: creating the engine (ensureEngine) gives it
-  // its own McpBrowser and its own chrome-devtools-mcp subprocess, so one
-  // profile connecting, failing, or later crashing never touches another.
+  // its own ServerExtLink, so one profile connecting, failing, or later
+  // crashing never touches another.
   async function connectProfile(id) {
     const eng = ensureEngine(id);
     // Already connected or connecting — e.g. the bar just picked a profile
     // the multi-profile panel already has running, or vice versa. Reuse it
-    // rather than opening a second connection to the same browser, which
-    // would mean a second, redundant "Allow remote debugging?" prompt for
-    // no reason (that dialog is per connection attempt, not remembered
-    // across separate ones, even to the same already-authorized browser).
+    // rather than opening a second, redundant connection to the same
+    // profile.
     if (eng.browser.state === "connected" || eng.browser.state === "connecting") {
-      // Nothing to (re)connect, but the bar/panel still need telling — an
-      // extension-mode profile's own ExtLink only ever emits "status" from
-      // inside connect()/disconnect(), neither of which this fast path
-      // calls, so without this the renderer is left showing whatever it
-      // rendered right before this call (typically "connecting", from the
-      // circle click that led here) forever: nothing else was ever going to
-      // update it. This is exactly the case of picking a profile that was
-      // already connected before — the common case for any profile picked
-      // more than once in a session, including the one restored at startup.
+      // Nothing to (re)connect, but the bar/panel still need telling — this
+      // engine's own browser only ever emits "status" from inside
+      // connect()/disconnect(), neither of which this fast path calls, so
+      // without this the renderer is left showing whatever it rendered
+      // right before this call (typically "connecting", from the circle
+      // click that led here) forever: nothing else was ever going to update
+      // it. This is exactly the case of picking a profile that was already
+      // connected before — the common case for any profile picked more than
+      // once in a session, including the one restored at startup.
       pushStatus(id);
       return eng.browser.status();
     }
-    const { choiceId } = parseProfileKey(id);
-    const wasAttach = browserChoices().find((c) => c.id === choiceId)?.mode === "attach";
-    if (wasAttach) await scanRunning();
     const { choice, profile } = resolveProfile(id);
     if (!choice) throw new Error("that profile is no longer offered");
     // Not awaited — see the identical note in app:chooseProfile: this is a
@@ -1076,137 +874,41 @@ app.whenReady().then(async () => {
     // here would add that same delay to every single connect, not just a
     // rare slow one.
     if (id === primaryEngineKey()) syncLinkedProfile().catch(() => {});
-    // An extension-mode profile's socket can be mid-reconnect for a moment
-    // even while the Browser Profile panel still shows it "connected" (that
-    // reads the roster a beat earlier/later than this exact instant) — a
-    // Manifest V3 service worker Chrome tore down for being idle takes a
-    // little while to wake back up and re-hello (bridge.js's own 2s retry,
-    // or up to a minute for its keep-alive alarm). Without this, clicking a
-    // profile's circle right in that gap failed outright with "not connected
-    // yet", even though the same profile connects fine a couple of seconds
-    // later — so give it a few retries before actually giving up.
+    // This profile's connection can be mid-reconnect for a moment even while
+    // the Browser Profile panel still shows it "connected" (that reads the
+    // roster a beat earlier/later than this exact instant) — give it a few
+    // retries before actually giving up.
+    const until = Date.now() + 5000;
     let status;
-    if (choice.ext) {
-      const until = Date.now() + 5000;
-      for (;;) {
-        try {
-          status = await eng.browser.connect(connectOptions(choice, profile));
-          break;
-        } catch (err) {
-          if (Date.now() >= until) throw err;
-          await new Promise((r) => setTimeout(r, 300));
-        }
+    for (;;) {
+      try {
+        status = await eng.browser.connect();
+        break;
+      } catch (err) {
+        if (Date.now() >= until) throw err;
+        await new Promise((r) => setTimeout(r, 300));
       }
-    } else {
-      status = await eng.browser.connect(connectOptions(choice, profile));
-    }
-    if (choice.mode === "attach" && !choice.octo && !choice.ext) {
-      await importFromExtension(eng, { ...choice, profile: profile || choice.profile }).catch((err) => console.warn("[import]", err?.message || err));
     }
     saveSettings({ activeProfiles: [...new Set([...(settings.activeProfiles || []), id])] });
     return status;
   }
 
-  // The reverse of fromPanel: an extension-mode profile asking the app to do
-  // something only the app should decide (which bid profile applies, what
-  // prompt/settings/style it carries, whether a key/profile is set up
-  // right) — see bid-profiles.js. Talking to OpenAI (or the user's own
-  // ChatGPT tab) and sending the result to the collector is the extension's
-  // own job now; the app only resolves the data behind that decision.
-  extServer.on("message", (installId, msg) => {
-    if (!msg || msg.type !== "appRequest") return;
-    // Everything here — including resolving the engine/link, not just the
-    // bidProfiles call — runs inside this chain: `reply` is the only way the
-    // extension's matching sendAppRequest() ever resolves (it has no timeout
-    // of its own), so anything thrown outside this chain would leave it
-    // hanging forever instead of failing fast.
-    Promise.resolve()
-      .then(() => {
-        const key = `ext:${installId}${PROFILE_SEP}${installId}`;
-        const eng = ensureEngine(key);
-        const linkedProfileId = settings.profileLinks?.[key] ?? null;
-        switch (msg.payload?.type) {
-          case "RESOLVE_WRITER": {
-            // Stop (stopGenerateChatFor) aborts this specific controller;
-            // nothing else ever does, so it's safe to just overwrite without
-            // checking for a previous one — this profile only ever runs one
-            // generate at a time (background.js's own queue sees to that).
-            const controller = new AbortController();
-            pendingGenerateChat.set(installId, controller);
-            return bidProfiles
-              .resolveWriter(eng, msg.payload, controller.signal)
-              .finally(() => {
-                if (pendingGenerateChat.get(installId) === controller) pendingGenerateChat.delete(installId);
-              });
-          }
-          case "PREFLIGHT_CHECKLIST":
-            return bidProfiles.checklistFor(eng, linkedProfileId);
-          case "GENERATE_MANUAL": {
-            // One at a time per browser profile, same rule as the old
-            // extension-side manualBusy flag — just scoped per installId
-            // instead of globally, since this app can have several real
-            // browser profiles each with their own Manual Generate in flight.
-            // Its own map (pendingManualGenerate), not pendingGenerateChat:
-            // the feed's own RESOLVE_WRITER calls use that one for the same
-            // installId, and Manual has always been usable concurrently with
-            // a feed run — sharing one map would have the two clobber each
-            // other's controller.
-            if (pendingManualGenerate.has(installId)) {
-              return { ok: false, error: "the last one is still being written" };
-            }
-            const controller = new AbortController();
-            pendingManualGenerate.set(installId, controller);
-            sendToWindow("rt:profileMessage", { profileId: key, message: { type: "MANUAL_STATUS", stage: "generating" } });
-            return bidProfiles
-              .generateManual(eng, msg.payload.job, linkedProfileId, controller.signal)
-              .finally(() => {
-                if (pendingManualGenerate.get(installId) === controller) pendingManualGenerate.delete(installId);
-                // Otherwise the multi-profile panel's log line is left on
-                // whatever stage this run last reached ("saving (...)")
-                // forever — there is no later message to overwrite it with,
-                // since a Manual run only ever reports its stages up to here.
-                sendToWindow("rt:profileMessage", { profileId: key, message: { type: "MANUAL_IDLE" } });
-              });
-          }
-          // The extension's own Force Stop (background.js's FORCE_STOP case)
-          // reaches here: aborting its side of the wait already lets
-          // sendAppRequest settle, but that leaves whatever this app was
-          // actually doing (a real ChatGPT call, a collector request)
-          // running to completion anyway — this is what actually stops it,
-          // the same way switching away from a linked profile already does.
-          case "STOP_GENERATE":
-            stopGenerateChatFor(installId);
-            return { ok: true };
-          default:
-            return { ok: false, error: `unknown app request: ${msg.payload?.type}` };
-        }
-      })
-      .then((value) => extServer.send(installId, { type: "appReply", reqId: msg.reqId, value }))
-      .catch((err) => extServer.send(installId, { type: "appReply", reqId: msg.reqId, value: { ok: false, error: err?.message || String(err) } }));
-  });
-
   // No profile — linked, paired, or otherwise — connects itself. The app
-  // never opens a browser connection (CDP or extension) except as the
-  // direct result of a user action (a bar pick, Start, or Select in the
-  // paired-profiles panel): launching the app, a profile opening, a
-  // profile linking, or a profile pairing with the connector extension are
-  // none of them a reason to connect on their own. An extension-mode
-  // profile's socket registers with the app (and shows ready in the bar)
-  // the instant its token/name are set, entirely on its own — but it only
-  // starts driving anything once the user actually picks it, same as any
-  // other profile.
-  scanRunning(); // just refreshes the choice list, nothing more
+  // never opens a connection except as the direct result of a user action
+  // (a bar pick, Start, or Select in the paired-profiles panel): launching
+  // the app, a profile opening, or a profile linking are none of them a
+  // reason to connect on their own. A profile paired with the backend shows
+  // ready in the bar the instant it's reachable there — but it only starts
+  // driving anything once the user actually picks it, same as any other
+  // profile.
+  scanRunning(); // just refreshes the Octo-name match list, nothing more
 
   async function disconnectProfile(id) {
     const eng = engines.get(id);
     if (!eng) return { state: "disconnected" };
-    if (id === primaryEngineKey()) clearInterval(debugWatch); // Stop, while waiting for debugging to be turned on
     // Whatever a run had in flight stops first, so it does not reconnect —
-    // the extension's own run (fromPanel STOP, which now also covers its own
-    // OpenAI/ChatGPT-tab call) and, for an ext-mode profile, any
-    // RESOLVE_WRITER lookup this app itself still has in flight for it.
-    const { choiceId } = parseProfileKey(id);
-    if (choiceId.startsWith("ext:")) stopGenerateChatFor(choiceId.slice("ext:".length));
+    // the extension's own run (fromPanel STOP, which also covers its own
+    // OpenAI/ChatGPT-tab call).
     await eng.api.fromPanel({ type: "STOP" }).catch(() => {});
     await eng.browser.disconnect();
     saveSettings({ activeProfiles: (settings.activeProfiles || []).filter((x) => x !== id) });
@@ -1219,11 +921,11 @@ app.whenReady().then(async () => {
   async function syncLinkedProfile() {
     const c = currentChoice();
     const key = c?.mode === "attach" && c.profile ? `${c.id}\u0001${c.profile.dir}` : null;
-    // An extension-mode profile's storage.set is a round trip over its own
-    // socket — if that profile isn't live right this instant (its MV3
-    // service worker momentarily asleep, say), it rejects immediately. This
-    // sync is a nice-to-have, not something picking/connecting/disconnecting
-    // a profile should ever be blocked or broken by: every caller of this
+    // A profile's storage.set is a round trip over its own connection — if
+    // that profile isn't live right this instant (its MV3 service worker
+    // momentarily asleep, say), it rejects immediately. This sync is a
+    // nice-to-have, not something picking/connecting/disconnecting a
+    // profile should ever be blocked or broken by: every caller of this
     // function awaits it unguarded, so one profile's storage hiccup must
     // never take down the whole app:chooseProfile/app:choose/connectProfile
     // call it's part of.
@@ -1234,63 +936,11 @@ app.whenReady().then(async () => {
     }
   }
 
-  // What the app needs before a run can write anything. With these in its
-  // own settings it works from what was picked in it, and Connect opens no tab.
-  const ESSENTIALS = ["apiKey", "country", "role"];
-  async function hasEssentials(eng) {
-    const { profile = {} } = await eng.api.chrome.storage.local.get("profile");
-    return ESSENTIALS.every((k) => String(profile[k] ?? "").trim());
-  }
+  const pushChoices = () => sendToWindow("app:choices", { choices: browserChoices(), choice: currentChoice()?.id ?? null });
+  pushChoicesIfReady = pushChoices;
 
-  // Fills in the settings the app is missing from the extension in that
-  // browser (see extension-import.js), then has the panel read them again.
-  // Reading them means opening one of the extension's pages in the profile,
-  // so it is done once per profile, and only while the app still lacks the
-  // essentials: after that the app keeps what was picked in it.
-  async function importFromExtension(eng, choice) {
-    const key = `${choice.id}|${choice.profile?.dir || ""}`;
-    if (settings.imported?.[key] || (await hasEssentials(eng))) return;
-    saveSettings({ imported: { ...(settings.imported || {}), [key]: new Date().toISOString() } });
-    const done = await importExt({
-      storage: eng.api.chrome.storage.local,
-      browser: eng.browser,
-      running: choice.running,
-      profile: choice.profile
-    });
-    if (!done) return;
-    if (eng.id === primaryEngineKey()) {
-      importNote = done.note;
-      win?.webContents.reload();
-    }
-    console.log(`[import] from ${done.from}: ${done.filled.join(", ")}`);
-  }
-
-  const pushChoices = () => sendToWindow("app:choices", { choices: browserChoices(), choice: currentChoice().id });
-  pushChoicesIfReady = pushChoices; // extServer's "roster" listener (module scope, above) can push now
-
-  // Coming back to the window — typically from the browser, having opened or
-  // closed a profile, or switched debugging on — finds what is running now.
+  // Coming back to the window finds what Octo Browser has open now.
   const rescan = () => scanRunning().then(pushChoices);
-
-  // After "Turn on debugging": watched until that browser's debugging is on,
-  // then connected to without another click.
-  let debugWatch = null;
-  function watchForDebugging(id) {
-    clearInterval(debugWatch);
-    const until = Date.now() + 3 * 60 * 1000;
-    debugWatch = setInterval(async () => {
-      if (Date.now() > until || currentEngine().browser.state !== "disconnected" || settings.browserId !== id) {
-        clearInterval(debugWatch);
-        return;
-      }
-      await scanRunning();
-      pushChoices();
-      if (currentChoice().id === id && currentChoice().debug) {
-        clearInterval(debugWatch);
-        connectChosen().catch((err) => sendToWindow("app:status", { ...currentEngine().browser.status(), error: err?.message || String(err) }));
-      }
-    }, 2000);
-  }
 
   // --- the panel's chrome.runtime / chrome.tabs / chrome.scripting ---------
   // Always the profile picked in the bar — a second profile connected via
@@ -1302,11 +952,10 @@ app.whenReady().then(async () => {
   // settles) — without this, the panel's very first GET_STATE on open hit
   // that gap and showed a raw "not connected yet" straight through, even
   // though the same profile would answer fine a few hundred ms later. Give
-  // an ext-mode engine a short grace window to come up before giving up;
-  // a CDP-mode one (or one simply never opened) fails exactly as before.
+  // it a short grace window to come up before giving up.
   ipcMain.handle("rt:send", async (_e, message) => {
     const eng = currentEngine();
-    if (eng.browser.state !== "connected" && parseProfileKey(eng.id).choiceId.startsWith("ext:")) {
+    if (eng.browser.state !== "connected" && isExtChoiceId(parseProfileKey(eng.id).choiceId)) {
       const until = Date.now() + 3000;
       while (Date.now() < until && eng.browser.state !== "connected") {
         await new Promise((r) => setTimeout(r, 200));
@@ -1315,14 +964,7 @@ app.whenReady().then(async () => {
     // A connection test goes panel -> extension -> back to this app, whose
     // own test waits for the real answer rather than a fixed cutoff (see
     // bid-profiles.js's TEST_TIMEOUT_MS) — this just needs to outlast that
-    // with margin, not impose a shorter limit of its own. PREFLIGHT makes the
-    // same round trip internally (background.js's preflight() awaits its own
-    // RESOLVE_WRITER/PREFLIGHT_CHECKLIST appRequest, up to several minutes on
-    // bridge.js's own allowance) — without this, a service-worker wake-up
-    // that happens to land inside that window made the panel give up with
-    // "timed out waiting for the extension" well before the extension's own
-    // answer ever got a chance to arrive. START kicks off the same checks
-    // before it does anything else, so it needs the same allowance.
+    // with margin, not impose a shorter limit of its own.
     const slow =
       message?.type === "TEST_CONNECTION" ||
       message?.type === "LIST_MODELS" ||
@@ -1337,24 +979,20 @@ app.whenReady().then(async () => {
   // GET_PROFILES (and anything else that only reads shared, profile-agnostic
   // state off the collector) doesn't need to go through whichever profile
   // happens to be picked in the bar — that one may never have been opened
-  // yet, or may still be waking its service worker back up, which is what
-  // made the Browser Profile panel sit for 15s and often still fail. Any
-  // profile the extension roster currently reports connected can answer it
-  // just as well, with a couple of quick retries for that same wake-up gap.
-  // Any currently-connected profile's extension, asked the same
-  // profile-agnostic message — used for reads nothing about "which profile
-  // is picked" should ever block (GET_PROFILES chief among them).
+  // yet, or may still be waking its service worker back up. Any
+  // currently-connected profile can answer it just as well, with a couple
+  // of quick retries for that same wake-up gap.
   async function sendToAnyProfile(message) {
     const candidates = [];
     if (currentEngine().browser.state === "connected") candidates.push(currentEngine());
-    for (const { installId } of extServer.rosterEntries()) {
+    for (const installId of serverRosterLive.keys()) {
       // Every other place this key is built includes the PROFILE_SEP+dir
       // suffix (see primaryEngineKey/resolveProfile) — missing it here meant
       // this always created a brand-new, never-reused engine for a key no
       // other code path ever looks up again, on every single call, instead
       // of reusing whatever engine (if any) the bar had already connected
       // for that profile.
-      const eng = ensureEngine(`ext:${installId}${PROFILE_SEP}${installId}`);
+      const eng = ensureEngine(`extsrv:${installId}${PROFILE_SEP}${installId}`);
       if (eng.browser.state === "connected" && !candidates.includes(eng)) candidates.push(eng);
     }
     if (!candidates.includes(currentEngine())) candidates.push(currentEngine());
@@ -1365,14 +1003,13 @@ app.whenReady().then(async () => {
       tried.add(eng);
       for (let attempt = 0; attempt < 2; attempt++) {
         try {
-          // Short, not the 15s default: a profile can look "connected" for
-          // up to 90s after its real socket actually drops (see ext-server's
-          // graceMs — deliberately long, so the bar doesn't flicker on a
-          // routine reconnect), so with several profiles paired, trying each
-          // one at the full default in turn could tie this up for minutes
-          // before ever reaching one that's genuinely still there. This is
-          // asking several candidates on purpose; let a truly dead one fail
-          // fast rather than hold up every other one behind it.
+          // Short, not the 15s default: a profile can look "connected" for a
+          // little while after its real connection actually drops, so with
+          // several profiles paired, trying each one at the full default in
+          // turn could tie this up for minutes before ever reaching one
+          // that's genuinely still there. This is asking several candidates
+          // on purpose; let a truly dead one fail fast rather than hold up
+          // every other one behind it.
           return await eng.api.fromPanel(message, { timeoutMs: 3000 });
         } catch (err) {
           lastErr = err;
@@ -1391,7 +1028,7 @@ app.whenReady().then(async () => {
   // Country/Role list this answers populates anyway, just with no custom
   // styles offered until a profile is.
   ipcMain.handle("app:getProfiles", async () => {
-    const list = await bidProfiles.listProfiles();
+    const list = await bidProfiles.listProfiles({ serverUrl: settings.serverUrl, adminKey: serverAdminKey() });
     if (!list.ok) return list;
     let styles = {};
     try {
@@ -1418,22 +1055,23 @@ app.whenReady().then(async () => {
   // --- the browser bar ------------------------------------------------------
   // app:state is asked exactly once, right as the panel loads (see preload.js)
   // — so this doubles as the one place the startup splash's progress comes
-  // from: each step here is a real, already-stored load (a browser scan, the
-  // collector's bid profiles, a browser-profile link, Octo's folders) rather
-  // than anything a splash step could get stuck forever waiting on a person
-  // to type in (an API key, say) — none of those are asked for here.
-  const STARTUP_STEPS = 6;
+  // from: each step here is a real, already-stored load (an Octo Browser
+  // scan, the collector's bid profiles, a browser-profile link, Octo's
+  // folders) rather than anything a splash step could get stuck forever
+  // waiting on a person to type in (an API key, say) — none of those are
+  // asked for here.
+  const STARTUP_STEPS = 5;
   const sendStartupProgress = (step, label) => win?.webContents.send("app:loadProgress", { step, total: STARTUP_STEPS, label });
 
-  // Ext-mode profile picked in the bar can still be mid-handshake right after
+  // A profile picked in the bar can still be mid-handshake right after
   // launch, or right after being picked (see the identical wait in rt:send,
   // above) — give it a bounded window so the splash's own "ready" means
-  // actually connected, not "about to be". A CDP profile, or nothing picked
-  // yet, has nothing to wait for. onStuck, when given, is called every tick
-  // once waiting is taking a while — the profile-switch gate uses it to keep
-  // its splash on screen with an alert rather than silently timing out.
+  // actually connected, not "about to be". onStuck, when given, is called
+  // every tick once waiting is taking a while — the profile-switch gate
+  // uses it to keep its splash on screen with an alert rather than silently
+  // timing out.
   async function waitForExtensionConnection(timeoutMs = 8000, onStuck) {
-    if (!parseProfileKey(currentEngine().id).choiceId.startsWith("ext:")) return true;
+    if (!isExtChoiceId(parseProfileKey(currentEngine().id).choiceId)) return true;
     const until = Date.now() + timeoutMs;
     const stuckAfter = Date.now() + 2500;
     while (Date.now() < until && currentEngine().browser.state !== "connected") {
@@ -1443,27 +1081,10 @@ app.whenReady().then(async () => {
     return currentEngine().browser.state === "connected";
   }
 
-  // The same round trip Test Connection makes, run once on startup with
-  // whatever the picked profile's own storage already has saved — nothing a
-  // person has to type in first, so this never waits on one. No saved key,
-  // or no connection to ask over, means there's nothing to test; either way
-  // this never blocks the splash past its own bound.
-  async function testChatGptOnStartup() {
-    const eng = currentEngine();
-    if (eng.browser.state !== "connected") return;
-    try {
-      const { profile = {} } = await eng.api.chrome.storage.local.get("profile");
-      const apiKey = String(profile.apiKey || "").trim();
-      const model = String(profile.model || "").trim();
-      if (!apiKey || !model) return;
-      await Promise.race([
-        eng.api.fromPanel({ type: "TEST_CONNECTION", method: "api", apiKey, model }),
-        new Promise((_, reject) => setTimeout(() => reject(new Error("timed out")), 10000))
-      ]);
-    } catch (err) {
-      console.warn("[startup] ChatGPT test:", err?.message || err);
-    }
-  }
+  // Testing a profile's own ChatGPT key on startup used to live here — the
+  // key is server-owned now (see the bot app's ChatGPT & extensions
+  // settings), not read from any profile's own storage, so there is nothing
+  // local left for this to test.
   // What "ready to run" means: the three things a person sets up in the
   // bar's own icons (User Settings, ChatGPT Settings, the link to a bid
   // profile), read from wherever each already lives rather than asked for
@@ -1483,11 +1104,6 @@ app.whenReady().then(async () => {
     const country = String(profile.country || "").trim();
     const role = String(profile.role || "").trim();
     const userOk = !!(country && role);
-    const method = profile.aiMethod || "api";
-    const gptOk =
-      method === "auto"
-        ? !!String(profile.chatgptModel || "").trim()
-        : !!(String(profile.apiKey || "").trim() && String(profile.model || "").trim());
     const linked = !!settings.profileLinks?.[eng.id];
     const extOk = eng.browser.state === "connected";
     return [
@@ -1503,12 +1119,12 @@ app.whenReady().then(async () => {
         ok: userOk,
         detail: userOk ? `${country} · ${role}` : "Country and role aren't set yet"
       },
-      {
-        key: "gpt",
-        label: "ChatGPT Settings",
-        ok: gptOk,
-        detail: gptOk ? "Connected" : method === "auto" ? "ChatGPT's model name isn't set yet" : "API key or model isn't set yet"
-      },
+      // ChatGPT readiness used to be its own check here, read from the
+      // picked profile's own local storage — removed along with the
+      // extension's old per-install ChatGPT Settings panel that set those
+      // fields; the key is server-owned now (see the bot app's own ChatGPT
+      // & extensions settings) and isn't something this profile's storage
+      // can answer for.
       {
         key: "link",
         label: "Browser profile link",
@@ -1528,8 +1144,8 @@ app.whenReady().then(async () => {
   }
   ipcMain.handle("app:state", async () => {
     await scanRunning();
-    sendStartupProgress(1, "Scanning installed browsers…");
-    await bidProfiles.listProfiles().catch(() => {});
+    sendStartupProgress(1, "Checking Octo Browser profiles…");
+    await bidProfiles.listProfiles({ serverUrl: settings.serverUrl, adminKey: serverAdminKey() }).catch(() => {});
     sendStartupProgress(2, "Loading bid profiles…");
     await syncLinkedProfile();
     sendStartupProgress(3, "Linking browser profiles…");
@@ -1537,14 +1153,12 @@ app.whenReady().then(async () => {
     sendStartupProgress(4, "Checking Octo Browser folders…");
     await waitForExtensionConnection();
     sendStartupProgress(5, "Connecting to the browser extension…");
-    await testChatGptOnStartup();
-    sendStartupProgress(6, "Testing the ChatGPT connection…");
     const readinessItems = await computeSettingsReadiness();
     win?.webContents.send("app:readiness", { items: readinessItems, ready: readinessItems.every((i) => i.ok) });
     return {
       note: importNote,
       choices: browserChoices(),
-      choice: currentChoice().id,
+      choice: currentChoice()?.id ?? null,
       alwaysOnTop: settings.alwaysOnTop !== false,
       ...currentEngine().browser.status()
     };
@@ -1555,45 +1169,33 @@ app.whenReady().then(async () => {
   // profile the bar just picked (see preload.js's pick()). Its own progress
   // channel is a separate pair (app:profileLoadProgress/app:profileReadiness)
   // so this never collides with a startup splash that might still be
-  // finishing. Unlike startup, the extension wait here is long and reports
-  // back every few seconds while it's still going — a profile just clicked
-  // in the bar is the one thing on screen the person is actually waiting on,
-  // so it's worth more patience (and more visible waiting) than a silent
-  // background scan is at launch.
-  const PROFILE_CHECK_STEPS = 2;
+  // finishing.
+  const PROFILE_CHECK_STEPS = 1;
   ipcMain.handle("app:checkProfileReadiness", async () => {
     const send = (step, label, stuck) =>
       win?.webContents.send("app:profileLoadProgress", { step, total: PROFILE_CHECK_STEPS, label, stuck });
     send(0, "Connecting to the browser extension…");
-    const connected = await waitForExtensionConnection(45000, () =>
+    await waitForExtensionConnection(45000, () =>
       send(0, "Still waiting for the browser extension to connect…", true)
     );
-    send(1, "Testing the ChatGPT connection…");
-    if (connected) await testChatGptOnStartup();
-    send(2, "Ready.");
+    send(1, "Ready.");
     const items = await computeSettingsReadiness();
     win?.webContents.send("app:profileReadiness", { items, ready: items.every((i) => i.ok) });
   });
 
   // The browser, as the panel's checks before a run see it: connected, or
-  // able to connect when the run starts — or what is in the way.
+  // not paired at all — or what is in the way.
   ipcMain.handle("app:checkBrowser", async () => {
     const label = "Browser";
-    if (currentChoice().octo) return { key: "browser", label, state: "fail", detail: "Octo Browser works in Manual, with Catch Job — pick a Chrome profile for Auto" };
-    const s = currentEngine().browser.status();
-    if (s.state === "connected") {
-      return { key: "browser", label, state: "ok", detail: `connected to ${s.browser} through the Chrome DevTools MCP server` };
-    }
-    if (s.state === "connecting") return { key: "browser", label, state: "ok", detail: "connecting…" };
-    if (currentChoice().mode === "attach") await scanRunning();
     const c = currentChoice();
-    if (!c) return { key: "browser", label, state: "fail", detail: "no Google Chrome found — install it, or pick chrome.exe in the bar" };
-    if (c.mode === "attach") {
-      if (!c.debug) return { key: "browser", label, state: "fail", detail: `${c.browser}: remote debugging is off — click “Turn on debugging” in the bar` };
-      if (!c.profile) return { key: "browser", label, state: "fail", detail: `${c.browser}: pick the profile to work in, in the bar` };
-      return { key: "browser", label, state: "ok", detail: `connects to ${c.browser} · ${c.profile.name} when the run starts` };
+    if (!c) return { key: "browser", label, state: "fail", detail: "no extension paired with the server yet — see the Server settings" };
+    if (c.octo && currentEngine().browser.state !== "connected") {
+      return { key: "browser", label, state: "fail", detail: "Octo Browser works in Manual, with Catch Job — connect its extension first" };
     }
-    return { key: "browser", label, state: "ok", detail: `starts ${c.label.replace(/ — .*$/, "")} when the run starts` };
+    const s = currentEngine().browser.status();
+    if (s.state === "connected") return { key: "browser", label, state: "ok", detail: `connected through the backend server · ${c.profile?.name || c.id}` };
+    if (s.state === "connecting") return { key: "browser", label, state: "ok", detail: "connecting…" };
+    return { key: "browser", label, state: "fail", detail: "not connected — pair this profile's extension with the server, then pick it in the bar" };
   });
   ipcMain.handle("app:catchJob", async () => {
     const browser = currentEngine().browser;
@@ -1607,28 +1209,7 @@ app.whenReady().then(async () => {
   });
   ipcMain.handle("app:scan", async () => {
     await scanRunning();
-    return { choices: browserChoices(), choice: currentChoice().id };
-  });
-
-  // An Octo profile is never started or restarted from here. One open with its
-  // remote debugging off is watched until it is switched on in the profile,
-  // then connected to, as Chrome is; the app does not open the setting page,
-  // since that would start Octo's browser outside Octo.
-  function waitForOcto(choice) {
-    if (choice.closed) return { ok: false, error: `${choice.profile.name} is not running — start it in Octo Browser, then click Connect` };
-    watchForDebugging(choice.id);
-    return { ok: true, octo: true, browser: choice.profile.name };
-  }
-
-  ipcMain.handle("app:enableDebug", async () => {
-    await scanRunning();
-    const choice = currentChoice();
-    if (choice.mode !== "attach") return { ok: false, error: "pick a running browser first" };
-    if (choice.debug) return { ok: true, already: true };
-    if (choice.octo) return waitForOcto(choice);
-    openDebugSetting(choice.running, choice.profile?.dir);
-    watchForDebugging(choice.id);
-    return { ok: true, browser: choice.browser };
+    return { choices: browserChoices(), choice: currentChoice()?.id ?? null };
   });
 
   ipcMain.handle("app:links", () => settings.profileLinks || {});
@@ -1640,6 +1221,68 @@ app.whenReady().then(async () => {
     saveSettings({ octoToken: token ? safeStorage.encryptString(token).toString("base64") : "", octoFolders: folders });
     return { ok: true, token: octoToken(), folders: settings.octoFolders };
   });
+  // The backend server's own URL/admin key -- what pollServerRoster() and
+  // createServerExtEngineInstance use to reach and control any extsrv:
+  // profile. Saved only; read back with the key never decrypted to the
+  // renderer, same shape as app:saveOcto/octoToken above.
+  ipcMain.handle("app:getServer", () => ({
+    serverUrl: settings.serverUrl || "",
+    adminKeySet: Boolean(settings.serverAdminKey),
+    error: serverRosterError
+  }));
+  ipcMain.handle("app:saveServer", async (_e, { serverUrl, adminKey }) => {
+    if (adminKey && !safeStorage.isEncryptionAvailable()) return { ok: false, error: "Windows could not protect the key, so it was not saved" };
+    const patch = { serverUrl: String(serverUrl || "").trim() };
+    // A blank field means "leave the saved key alone" (the popover's own
+    // placeholder promises this) — adminKey is `undefined` for that case,
+    // never an empty string, so there is no way left to clear a saved key
+    // from here by mistake. That used to be exactly how one went missing:
+    // reopening the popover and saving again with nothing retyped wiped it
+    // to "" every time.
+    if (adminKey) patch.serverAdminKey = safeStorage.encryptString(adminKey).toString("base64");
+    saveSettings(patch);
+    await pollServerRoster().catch(() => {});
+    return { ok: true, serverUrl: settings.serverUrl || "", adminKeySet: Boolean(settings.serverAdminKey), error: serverRosterError };
+  });
+
+  // The ChatGPT key/model/method and the connector token used to have their
+  // own panel on the frontend dashboard — moved here instead, since every
+  // other piece of "which server, which key" already lives in this app's own
+  // Server settings, and the dashboard is meant for bid-profile data, not
+  // server admin. These just proxy the same backend admin endpoints the old
+  // dashboard panel called, over the same serverUrl/serverAdminKey this
+  // app's Server popover already manages.
+  async function serverAdminFetch(path, { method = "GET", body } = {}) {
+    const url = String(settings.serverUrl || "").trim().replace(/\/+$/, "");
+    if (!url) return { ok: false, error: "set the backend URL first, under Server settings" };
+    try {
+      const res = await fetch(`${url}${path}`, {
+        method,
+        headers: { "Content-Type": "application/json", ...serverHeaders() },
+        body: body ? JSON.stringify(body) : undefined
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!data?.ok) {
+        return { ok: false, error: res.status === 401 ? "the admin key does not match the server" : data?.error || `HTTP ${res.status}` };
+      }
+      return data;
+    } catch (err) {
+      return { ok: false, error: `could not reach ${url} — ${err?.message || err}` };
+    }
+  }
+
+  ipcMain.handle("app:getAiSettings", () => serverAdminFetch("/api/admin/ai-settings"));
+  ipcMain.handle("app:saveAiSettings", (_e, patch) => serverAdminFetch("/api/admin/ai-settings", { method: "PATCH", body: patch }));
+  ipcMain.handle("app:testAiSettings", (_e, body) => serverAdminFetch("/api/admin/ai-settings/test", { method: "POST", body: body || {} }));
+  ipcMain.handle("app:revealAiApiKey", () => serverAdminFetch("/api/admin/ai-settings/reveal"));
+  // Same on-demand reveal as Octo's token field (app:saveOcto already
+  // returns its real token every time) — the Server admin key just never
+  // had an equivalent, so its own field could only ever show the saved-dots
+  // placeholder.
+  ipcMain.handle("app:revealServerAdminKey", () => ({ ok: true, adminKey: serverAdminKey() }));
+  ipcMain.handle("app:getExtToken", () => serverAdminFetch("/api/admin/ext-token"));
+  ipcMain.handle("app:rotateExtToken", () => serverAdminFetch("/api/admin/ext-token/rotate", { method: "POST" }));
+
   ipcMain.handle("app:saveLinks", async (_e, links) => {
     saveSettings({ profileLinks: links || {} });
     await syncLinkedProfile();
@@ -1653,38 +1296,19 @@ app.whenReady().then(async () => {
     return currentChoice();
   });
 
-  // One profile of a running browser — the only one the bar's own flow
-  // works in. Switching to a different profile of a DIFFERENT browser still
-  // needs disconnecting first (a different browser means a different
-  // chrome-devtools-mcp connection). Switching to a different profile of
-  // the SAME browser, while connected, instead retargets the existing
-  // connection in place — Chrome's own "Allow remote debugging?" is asked
-  // once per connection, not once per profile, so tearing the connection
-  // down just to pick a different profile of a browser already allowed
-  // would ask it again for no reason.
+  // One profile — the only one the bar's own flow works in. Every profile's
+  // own connection is entirely independent of whatever else the bar
+  // currently has — picking one never conflicts with anything else already
+  // connected, so there is no "disconnect first" guard here.
   ipcMain.handle("app:chooseProfile", async (_e, id, dir) => {
     const prevKey = primaryEngineKey();
-    const prevChoiceId = currentChoice()?.id;
     const prevEngine = prevKey ? engines.get(prevKey) : null;
-    const sameRunningBrowser = prevChoiceId === id && prevEngine && prevEngine.browser.state !== "disconnected";
 
     // Already connected as its own engine — the multi-profile panel's own
     // row, or a previous bar pick that moved there. Becoming the bar's pick
     // just points the bar at that already-running engine; nothing to
-    // disconnect or reconnect, so the "disconnect first" guard below does
-    // not apply to it.
+    // disconnect or reconnect.
     const targetKey = dir ? `${id}${PROFILE_SEP}${dir}` : id;
-    const targetEngine = engines.get(targetKey);
-    const targetAlreadyConnected = targetEngine && targetEngine.browser.state !== "disconnected";
-    // An extension-mode profile's own socket is entirely independent of
-    // whatever CDP (or other extension-mode) connection the bar currently
-    // has — unlike two different CDP attaches, picking one never conflicts
-    // with anything else already connected.
-    const isExt = id.startsWith("ext:");
-
-    if (!sameRunningBrowser && !targetAlreadyConnected && !isExt && currentEngine().browser.state !== "disconnected") {
-      return { ok: false, error: "disconnect first to work in another profile" };
-    }
 
     // Moving the bar off a profile fully cancels whatever it had in flight —
     // picking a different one is "I'm done here for now", not "keep that
@@ -1695,9 +1319,7 @@ app.whenReady().then(async () => {
     // long the old profile takes to wind down (a batch mid-flight, a slow
     // page) — its STOP, and whatever cleanup that triggers, finishes on its
     // own in the background while the new profile is already live.
-    if (!sameRunningBrowser && prevEngine && prevKey !== targetKey) {
-      const prevEngineChoiceId = parseProfileKey(prevKey).choiceId;
-      if (prevEngineChoiceId.startsWith("ext:")) stopGenerateChatFor(prevEngineChoiceId.slice("ext:".length));
+    if (prevEngine && prevKey !== targetKey) {
       prevEngine.api.fromPanel({ type: "STOP" }).catch(() => {});
     }
 
@@ -1710,25 +1332,7 @@ app.whenReady().then(async () => {
     // switch should happen right away" this handler otherwise guarantees.
     syncLinkedProfile().catch(() => {});
 
-    if (sameRunningBrowser) {
-      const newKey = primaryEngineKey();
-      const eng = renameEngineKey(prevKey, newKey);
-      const { choice, profile } = resolveProfile(newKey);
-      if (eng && choice && profile) {
-        // The connection moves to the new profile without reopening, but
-        // its settings (apiKey, country, role, master resume, …) are the
-        // new profile's own, same as reopening fresh would have given it —
-        // not whatever the previous profile had saved.
-        eng.api.storage.rebind(storageFileFor(DATA_DIR, newKey));
-        try {
-          await eng.browser.retarget({ profile, label: `${choice.browser} · ${profile.name}` });
-        } catch (err) {
-          console.warn("[retarget]", err?.message || err);
-        }
-      }
-    }
-
-    return { ok: true, choices: browserChoices(), choice: currentChoice().id };
+    return { ok: true, choices: browserChoices(), choice: currentChoice()?.id ?? null };
   });
 
   ipcMain.handle("app:connect", async () => {
@@ -1736,7 +1340,7 @@ app.whenReady().then(async () => {
       await connectChosen();
       return { ok: true, ...currentEngine().browser.status() };
     } catch (err) {
-      return { ok: false, debugOff: err instanceof DebugOffError, noProfile: err instanceof NoProfileError, error: err?.message || String(err) };
+      return { ok: false, error: err?.message || String(err) };
     }
   });
 
@@ -1749,14 +1353,10 @@ app.whenReady().then(async () => {
       const status = await connectProfile(id);
       return { ok: true, profileId: id, ...status };
     } catch (err) {
-      return { ok: false, profileId: id, debugOff: err instanceof DebugOffError, noProfile: err instanceof NoProfileError, error: err?.message || String(err) };
+      return { ok: false, profileId: id, error: err?.message || String(err) };
     }
   });
   ipcMain.handle("disconnect-profile", async (_e, id) => ({ ok: true, profileId: id, ...(await disconnectProfile(id)) }));
-  // A fresh pairing token for a brand-new browser profile's extension to
-  // present on its very first hello (see ext-server.js) — not persisted
-  // until that profile's extension actually connects with it.
-  ipcMain.handle("app:newPairingToken", () => ({ token: extServer.getKey() }));
   ipcMain.handle("list-profiles", () => [...engines.entries()].map(([id, eng]) => ({ id, ...eng.browser.status() })));
 
   // The panel's own title bar buttons.
@@ -1794,7 +1394,6 @@ app.on("before-quit", () => {
   quitting = true;
   tray?.destroy();
   for (const eng of engines.values()) {
-    eng.api.storage.flushNow();
     eng.browser.disconnect().catch(() => {});
   }
 });

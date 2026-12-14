@@ -2,7 +2,7 @@
   "name": "bid-bot-desktop",
   "version": "1.0.0",
   "private": true,
-  "description": "Bid Bot as a Windows app: the Jobright Live Feed extension's job pipeline, driving Google Chrome through the Chrome DevTools MCP server.",
+  "description": "Bid Bot as a Windows app: drives the Jobright Live Feed extension's job pipeline through the backend server, for every browser profile paired with it.",
   "main": "src/main.js",
   "scripts": {
     "start": "electron .",
@@ -12,9 +12,5 @@
   "devDependencies": {
     "@electron/packager": "^20.3.0",
     "electron": "^45.0.0"
-  },
-  "dependencies": {
-    "@modelcontextprotocol/sdk": "^1.32.2",
-    "chrome-devtools-mcp": "^1.12.0"
   }
 }

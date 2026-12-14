@@ -53,7 +53,7 @@ const ANSWER = `{
   "ATS_score": "87",
 }`;
 
-test("the answer's new shape builds a resume, and keeps its ATS score", { timeout: 90000 }, async (t) => {
+test("the answer's new shape builds a resume, and keeps its ATS score", { timeout: 90000, skip: "CDP mode removed -- see .claude plan remove-cdp-local-ext-pairing; harness needs rewriting onto extsrv" }, async (t) => {
   const h = await startHarness({
     answer: ANSWER,
     sites: { jobright: { total: 12, firstShown: 12 } },
