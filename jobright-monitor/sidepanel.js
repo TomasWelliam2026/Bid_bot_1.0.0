@@ -1320,16 +1320,15 @@ manualGenerateEl.addEventListener("click", async () => {
   settleManualResult(requestId, reply);
 });
 
-// Connected to an Octo Browser profile the app only reads a job from it, so
-// Auto is off and Manual gets Catch Job. It fills the form to look over before
-// Generate.
+// Connected to an Octo Browser profile: Catch Job is available (it fills the
+// form to look over before Generate), and the panel switches straight to
+// Auto, same as any other profile.
 const catchJobEl = $("catchJob");
 
 window.addEventListener("bidbot-octo-changed", () => {
   const octo = window.bidbotDesktop.octo;
   catchJobEl.hidden = !octo;
-  $("mode-auto").disabled = octo;
-  if (octo) selectMode($("mode-manual"));
+  if (octo) selectMode($("mode-auto"));
 });
 
 catchJobEl.addEventListener("click", async () => {
