@@ -195,15 +195,29 @@ function main() {
   // Later pages
   // ==========================================================================
 
-  const NEXT_PAGE_LINK = 'button[aria-label="View next page"]';
+  // LinkedIn paginates this list with numbered page buttons ("Page 1",
+  // "Page 2", …), not a single "next" control — confirmed live; a selector
+  // built around the latter never matches anything, so paging silently
+  // stopped after the first page's ~25 cards. The current page is the one
+  // carrying aria-current="true"; the next one is "Page {n+1}".
+  const PAGE_BUTTON = /^page (\d+)$/i;
 
   const isDisabled = (el) =>
     el.matches(":disabled") ||
     el.getAttribute("aria-disabled") === "true" ||
     /\bdisabled\b/i.test(el.getAttribute("class") || "");
 
+  function nextPageButton() {
+    const pages = [...document.querySelectorAll("button")]
+      .map((b) => ({ el: b, n: Number(PAGE_BUTTON.exec((b.getAttribute("aria-label") || "").trim())?.[1]) }))
+      .filter((p) => p.n);
+    const current = pages.find((p) => p.el.getAttribute("aria-current") === "true");
+    if (!current) return null;
+    return pages.find((p) => p.n === current.n + 1)?.el || null;
+  }
+
   function clickNext() {
-    const next = document.querySelector(NEXT_PAGE_LINK);
+    const next = nextPageButton();
     if (!next || isDisabled(next)) {
       status({ lastPage: true });
       return { ok: true, clicked: false, url: location.href };
@@ -391,11 +405,22 @@ function main() {
       };
     }
 
-    // The pane can still be mid-render right after the description box
-    // itself appears (the Apply link and the body text land separately) — a
-    // short settle before reading the apply link and the final text.
-    await sleep(SETTLE_MS);
-    return readDetail("pane");
+    // The description box, the Apply/"Apply on company website" link and the
+    // Easy Apply button do not all land in the same render — reading right
+    // after the description itself changes risks catching the *previous*
+    // job's still-stale apply link. Settled once two reads of the whole
+    // detail, SETTLE_MS apart, report the same apply address.
+    let last = readDetail("pane");
+    const deadline = Date.now() + SETTLE_MS * 4;
+    for (;;) {
+      await sleep(SETTLE_MS);
+      const now = readDetail("pane");
+      if (now.applyUrl === last.applyUrl && now.easyApply === last.easyApply && now.descriptionText === last.descriptionText) {
+        return now;
+      }
+      last = now;
+      if (Date.now() >= deadline) return now;
+    }
   }
 
   // ==========================================================================
