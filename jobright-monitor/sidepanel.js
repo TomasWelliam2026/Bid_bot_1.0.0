@@ -296,6 +296,18 @@ function addDetail(key, detail) {
       title.target = "_blank";
       title.rel = "noreferrer";
     }
+    // addJob already rendered a "no link" meta note for these two boards —
+    // true at the time (their cards never carry one), but stale now that one
+    // has actually been found. Drop just that word from the note, keeping
+    // "no company found" beside it if that is still true.
+    const meta = li.querySelector(".job-meta");
+    if (meta) {
+      const left = meta.textContent
+        .split(" · ")
+        .filter((part) => part !== "no link");
+      if (left.length) meta.textContent = left.join(" · ");
+      else meta.remove();
+    }
   }
 
   if (!detail?.ok) {
