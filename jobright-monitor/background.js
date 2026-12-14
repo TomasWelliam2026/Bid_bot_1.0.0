@@ -563,6 +563,17 @@ async function openFeedTab(source = SOURCES.jobright, url = source.url) {
     const onTarget = source === SOURCES.jobright || existing.url === url;
     await chrome.tabs.update(existing.id, onTarget ? { active: true } : { active: true, url });
     await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+    // A same-URL reuse (onTarget) never navigates, so the document — and
+    // whatever content script was injected into it at its last real page
+    // load — stays exactly as it was. An extension reload does not change
+    // that: the running script's own `window.__…Loaded` guard keeps a fresh
+    // re-injection from doing anything, so a tab left open across an
+    // extension update would silently keep running the old script forever,
+    // with no error (it looks fine from inside — just outdated). A reload
+    // forces a real navigation, so the current on-disk script always runs;
+    // cookies/login survive a reload, so the "keep the session warm" intent
+    // above is unaffected.
+    if (onTarget) await chrome.tabs.reload(existing.id);
     if (!onTarget || existing.status !== "complete") await waitForComplete(existing.id);
     feedTabId = existing.id;
     return existing.id;
