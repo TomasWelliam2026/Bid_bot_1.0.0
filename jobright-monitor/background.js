@@ -3625,11 +3625,28 @@ const JOB_READERS = [
         if (text(el).length > text(heading).length) description = text(el).slice(text(heading).length).trim();
       }
 
-      // "AI Data Engineer III | Rimini Street | LinkedIn"; unread messages
-      // put "(3) " in front.
-      const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
-      if (parts.at(-1) === "LinkedIn") parts.pop();
-      const company = parts.length > 1 ? parts.pop() : "";
+      // document.title only reflects the job on a direct /jobs/view/ visit —
+      // "AI Data Engineer III | Rimini Street | LinkedIn" there (unread
+      // messages put "(3) " in front). On the search-results page's own
+      // two-pane layout it never changes from the search's own query text no
+      // matter which job is open in the pane, confirmed live (document.title
+      // stayed `"data engineer" | LinkedIn` after opening a real posting) —
+      // that silently produced an empty company and the search query itself
+      // as the title. The title there is instead a `/jobs/view/` link inside
+      // the pane (the same address this reader's own url falls back to for
+      // Easy Apply), and the company is always an `a[href*="/company/"]`
+      // link — both confirmed live and used in preference to document.title
+      // whenever they're present.
+      const titleLink = [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a));
+      const companyLink = document.querySelector('a[href*="/company/"]');
+      let company = text(companyLink);
+      let title = text(titleLink);
+      if (!title || !company) {
+        const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
+        if (parts.at(-1) === "LinkedIn") parts.pop();
+        if (!company) company = parts.length > 1 ? parts.pop() : "";
+        if (!title) title = parts.join(" | ").trim();
+      }
 
       // The real catch: the employer's own address, decoded out of the
       // "Apply on company website" link's href — see content-linkedin.js's
@@ -3651,7 +3668,7 @@ const JOB_READERS = [
       return {
         visible: document.visibilityState === "visible",
         company,
-        title: parts.join(" | ").trim(),
+        title,
         url: applyUrl || linkedinUrl,
         // The "… more" button sits inside the text box.
         description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
