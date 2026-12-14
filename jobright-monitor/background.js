@@ -3605,10 +3605,16 @@ const JOB_READERS = [
       }
     },
     // The description is all in the page even while "… more" shows only its
-    // start.
+    // start. Works on both a direct /jobs/view/ visit and the search-results
+    // page's own right-hand pane — the heading can be an h1, h2 or h3 on
+    // either, confirmed live against the real, signed-in search-results
+    // layout (content-linkedin.js's descriptionBox() uses the same h1,h2,h3
+    // search for exactly that reason; an h2-only search missed it there,
+    // which is what this reader did before — "the tab shows no job yet"
+    // even with a job plainly open and its description showing).
     read: function readLinkedInJob() {
       const text = (el) => (el?.innerText || "").trim();
-      const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "About the job");
+      const heading = [...document.querySelectorAll("h1, h2, h3")].find((h) => text(h) === "About the job");
 
       let box = document.querySelector("#job-details");
       for (let el = heading; el && !box; el = el.parentElement) {
@@ -3625,12 +3631,28 @@ const JOB_READERS = [
       if (parts.at(-1) === "LinkedIn") parts.pop();
       const company = parts.length > 1 ? parts.pop() : "";
 
+      // The real catch: the employer's own address, decoded out of the
+      // "Apply on company website" link's href — see content-linkedin.js's
+      // own header comment for how this was found live. Null on an Easy
+      // Apply posting (nothing external to decode), where the LinkedIn
+      // page itself is the only address there is.
+      let applyUrl = null;
+      const applyLink = document.querySelector('a[href*="/safety/go/"], a[aria-label*="apply on company website" i]');
+      if (applyLink) {
+        try {
+          applyUrl = new URL(applyLink.getAttribute("href"), location.href).searchParams.get("url") || null;
+        } catch {
+          applyUrl = null;
+        }
+      }
+
       const id = new URLSearchParams(location.search).get("currentJobId") || /\/jobs\/view\/(\d+)/.exec(location.pathname)?.[1];
+      const linkedinUrl = id ? `https://www.linkedin.com/jobs/view/${id}/` : "";
       return {
         visible: document.visibilityState === "visible",
         company,
         title: parts.join(" | ").trim(),
-        url: id ? `https://www.linkedin.com/jobs/view/${id}/` : "",
+        url: applyUrl || linkedinUrl,
         // The "… more" button sits inside the text box.
         description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
       };
