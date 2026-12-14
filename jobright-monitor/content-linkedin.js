@@ -176,7 +176,16 @@ function main() {
     let fresh = 0;
     for (const card of cardsIn(root)) {
       if (found.size >= MAX_CANDIDATES) break;
-      const job = readCard(card, found.size + 1);
+      // One oddly-shaped card (a layout LinkedIn hasn't been seen in yet,
+      // signed out, an ad slot that slipped past the Dismiss-button filter)
+      // must not abort the whole scan — skip just that card.
+      let job;
+      try {
+        job = readCard(card, found.size + 1);
+      } catch (err) {
+        console.warn("[content-linkedin] skipped a card that failed to read", err);
+        continue;
+      }
       if (!job || found.has(job.key)) continue;
       found.set(job.key, job);
       fresh++;
@@ -425,6 +434,20 @@ function main() {
 
   // ==========================================================================
 
+  // A synchronous handler that throws never calls sendResponse at all — the
+  // sender's chrome.tabs.sendMessage is then left to time out or reject with
+  // Chrome's own generic "message port closed" text, which never reaches a
+  // job's own row as a readable error; it just looks like nothing happened.
+  // Every case below that can touch the live DOM goes through this so a
+  // failure is always a real { ok: false, error } instead of a silent hang.
+  const guard = (fn) => {
+    try {
+      return fn();
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  };
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     switch (msg?.type) {
       case "SCRAPE_DETAIL":
@@ -440,19 +463,19 @@ function main() {
         return true;
 
       case "PING":
-        sendResponse({ ok: true, url: location.href, streaming, total: found.size, keys: [...found.keys()] });
+        sendResponse(guard(() => ({ ok: true, url: location.href, streaming, total: found.size, keys: [...found.keys()] })));
         return false;
 
       case "START_STREAM":
-        sendResponse(start());
+        sendResponse(guard(start));
         return false;
 
       case "NEXT_PAGE":
-        sendResponse(clickNext());
+        sendResponse(guard(clickNext));
         return false;
 
       case "STOP_STREAM":
-        sendResponse(stop());
+        sendResponse(guard(stop));
         return false;
 
       case "ACCEPTED":
