@@ -164,6 +164,22 @@ const SOURCES = {
     inPageSearch: true,
     readsInPane: true,
     nextPage: true
+  },
+  // LinkedIn: two-pane, like Indeed/Glassdoor/ZipRecruiter — a card is
+  // clicked and its job read beside the list, no tab of its own. Its own
+  // real catch is unlike every other board here, though: a card's link never
+  // resolves as the job's page, and even the job's own linkedin.com address
+  // is never where the job actually lives — content-linkedin.js decodes the
+  // real employer-site URL straight out of the "Apply on company website"
+  // link's own href; see its header comment.
+  linkedin: {
+    name: "LinkedIn",
+    searched: true,
+    patterns: ["https://www.linkedin.com/jobs/search-results/*"],
+    script: "content-linkedin.js",
+    searchUrl: (search) => linkedinSearchUrl(search),
+    readsInPane: true,
+    nextPage: true
   }
 };
 
@@ -175,6 +191,22 @@ const FEED_PATTERNS = Object.values(SOURCES).flatMap((s) => s.patterns);
 
 // A job carries the board it came from; Jobright's cards predate the field.
 const sourceOf = (job) => SOURCES[job?.source] || SOURCES.jobright;
+
+// The job's own real address, for the two boards whose cards carry no link
+// that resolves as one (see content-ziprecruiter.js and content-linkedin.js):
+// known only once the job has actually been read.
+//   - LinkedIn: never its own linkedin.com address even once read — the real
+//     destination content-linkedin.js decodes out of the "Apply on company
+//     website" link (detail.applyUrl); detail.url (LinkedIn's own address,
+//     for an Easy Apply posting with nothing to decode) is the fallback.
+//   - ZipRecruiter: detail.url, the address the browser is left on once the
+//     card's description comes up — see readInPane there.
+// Every other board's own card link (job.href) is used as-is.
+function catchUrlOf(job, detail) {
+  if (job.source === "linkedin") return detail?.applyUrl || detail?.url || job.href || "";
+  if (job.source === "ziprecruiter") return detail?.url || job.href || "";
+  return job.href || detail?.url || "";
+}
 
 const feedTabIds = async () =>
   (await chrome.tabs.query({ url: FEED_PATTERNS })).map((t) => t.id).filter((id) => typeof id === "number");
@@ -1270,6 +1302,34 @@ function indeedSearchUrl(search) {
   return url.href;
 }
 
+// LinkedIn's own display names for the countries every other board's
+// searchUrl already covers — just the text its own location box accepts.
+const LINKEDIN_COUNTRIES = {
+  US: "United States", GB: "United Kingdom", CA: "Canada", AU: "Australia", IN: "India",
+  DE: "Germany", FR: "France", IE: "Ireland", NL: "Netherlands", ES: "Spain", IT: "Italy",
+  PL: "Poland", SE: "Sweden", CH: "Switzerland", BE: "Belgium", AT: "Austria", PT: "Portugal",
+  SG: "Singapore", JP: "Japan", PH: "Philippines", AE: "United Arab Emirates", ZA: "South Africa",
+  NZ: "New Zealand", BR: "Brazil", MX: "Mexico", RO: "Romania"
+};
+
+// LinkedIn's own search address, as its keyword box and location box write
+// it. Confirmed live, same gap found on Glassdoor: a plain, unquoted keyword
+// matches far too loosely, so the role is quoted the way LinkedIn's own box
+// writes a quoted term. Also confirmed live: with Remote checked and a whole
+// country (not a city) as the location, LinkedIn folds "remote" into the
+// keyword text itself rather than its separate Workplace type / f_WT facet —
+// checking that filter on a Romania search left the box reading
+// `"data engineer" remote` and the URL carrying no f_WT param at all, so that
+// facet is not used here either.
+function linkedinSearchUrl(search) {
+  const url = new URL("https://www.linkedin.com/jobs/search-results/");
+  const role = `"${search.role}"`;
+  url.searchParams.set("keywords", search.remote ? `${role} remote` : role);
+  url.searchParams.set("location", search.location || LINKEDIN_COUNTRIES[search.country] || LINKEDIN_COUNTRIES.US);
+  if (search.postedDays) url.searchParams.set("f_TPR", `r${search.postedDays * 86400}`);
+  return url.href;
+}
+
 // ---------------------------------------------------------------------------
 // Search terms, on every board that can be searched
 //
@@ -1603,9 +1663,9 @@ async function addCapture(job, detail) {
     board: SOURCES[job.source]?.name || SOURCES[runSource]?.name || job.source || "",
     company: job.company || detail?.company || "",
     title: job.title || detail?.title || "",
-    // ZipRecruiter's card link does not reliably open the job; the address it
-    // was read at does — the same choice saveJob makes.
-    url: (job.source === "ziprecruiter" && detail?.url) || job.href || detail?.url || "",
+    // ZipRecruiter's and LinkedIn's own card links never resolve as the
+    // job's real page — see catchUrlOf, the same choice saveJob makes.
+    url: catchUrlOf(job, detail),
     location: job.location || detail?.location || "",
     description: htmlToText(detail?.descriptionHtml) || detail?.descriptionText || "",
     note: detail?.ok
@@ -3455,10 +3515,12 @@ async function saveJob(job, detail, resume, signal, user) {
     // card's own link does not reliably resolve as the job's own page on a
     // fresh visit. There, the job's real link is only known once it has
     // actually been read: the address the browser is left on once the card
-    // is clicked and its description comes up (detail.url) — see readInPane
-    // in content-ziprecruiter.js, and the matching line in sidepanel.js's
-    // addDetail.
-    job_url: job.source === "ziprecruiter" ? detail?.url || job.href : job.href,
+    // is clicked and its description comes up (detail.url), or, on
+    // LinkedIn, the real employer-site address decoded out of the "Apply on
+    // company website" link (detail.applyUrl) — see readInPane in
+    // content-ziprecruiter.js and content-linkedin.js, catchUrlOf above, and
+    // the matching line in sidepanel.js's addDetail.
+    job_url: catchUrlOf(job, detail),
     job_des: detail.descriptionHtml,
     resume: resume?.html ?? null,
     coverletter: wrapCoverLetter(resume?.coverletter),

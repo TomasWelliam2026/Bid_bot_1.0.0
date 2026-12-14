@@ -80,6 +80,11 @@
       "matches": ["https://jobs.codemind.site/*"],
       "js": ["content-codemind.js"],
       "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.linkedin.com/jobs/*"],
+      "js": ["content-linkedin.js"],
+      "run_at": "document_idle"
     }
   ],
 

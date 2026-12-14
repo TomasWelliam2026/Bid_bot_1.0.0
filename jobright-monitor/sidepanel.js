@@ -46,10 +46,11 @@ function syncButtons() {
 // Job board
 //
 // The picker under Auto/Manual says where Auto fetches jobs from. Jobright,
-// CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter each have
-// a content script; every searched board but Jobright opens at the search
-// the form below asks for — CodeMind Jobs by driving its own search form in
-// place rather than a URL, since it keeps no search in its address at all.
+// CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed, LinkedIn and ZipRecruiter
+// each have a content script; every searched board but Jobright opens at the
+// search the form below asks for — CodeMind Jobs by driving its own search
+// form in place rather than a URL, since it keeps no search in its address
+// at all.
 // Monster can be picked but has no fetcher yet, so Start stays off and the
 // panel says why. The choice is remembered in this panel's own storage.
 // ---------------------------------------------------------------------------
@@ -62,12 +63,13 @@ const SOURCE_NAMES = {
   grabjobs: "GrabJobs",
   himalayas: "Himalayas",
   indeed: "Indeed",
+  linkedin: "LinkedIn",
   monster: "Monster",
   ziprecruiter: "ZipRecruiter"
 };
-const SUPPORTED_SOURCES = new Set(["jobright", "codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
+const SUPPORTED_SOURCES = new Set(["jobright", "codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "linkedin", "ziprecruiter"]);
 // Boards the search form applies to. Jobright's feed is its own recommendations.
-const SEARCHABLE_SOURCES = new Set(["codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "ziprecruiter"]);
+const SEARCHABLE_SOURCES = new Set(["codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "linkedin", "ziprecruiter"]);
 // Boards searched through an API: no tab, so no browser needed.
 const API_SOURCES = new Set(["himalayas"]);
 // What the status line says while a run opens that board's page.
@@ -79,6 +81,7 @@ const SOURCE_OPENING = {
   grabjobs: "Opening the GrabJobs job search…",
   himalayas: "Searching Himalayas…",
   indeed: "Opening the Indeed job search…",
+  linkedin: "Opening the LinkedIn job search…",
   ziprecruiter: "Opening the ZipRecruiter job search…"
 };
 const SOURCE_KEY = "jobSource";
@@ -271,11 +274,15 @@ function addDetail(key, detail) {
   li.dataset.detailed = "1";
   if (stageEl?.parentNode === li) clearStage();
 
-  // ZipRecruiter's card carries no permalink of its own — the job's real
-  // link is the address the browser is actually left on once the card is
-  // clicked and its description comes up, known only now that it has been
-  // read. The title becomes (or stays) a link to exactly that.
-  if (li.dataset.source === "ziprecruiter" && detail?.url) {
+  // ZipRecruiter's and LinkedIn's cards carry no permalink of their own —
+  // the job's real link is known only once it has actually been read: the
+  // address the browser is left on once the card is clicked and its
+  // description comes up (detail.url), or, on LinkedIn, the real
+  // employer-site address decoded out of the "Apply on company website"
+  // link (detail.applyUrl) — see catchUrlOf in background.js. The title
+  // becomes (or stays) a link to exactly that.
+  const sourceUrl = li.dataset.source === "linkedin" ? detail?.applyUrl || detail?.url : li.dataset.source === "ziprecruiter" ? detail?.url : null;
+  if (sourceUrl) {
     let title = li.querySelector(".job-title");
     if (title && title.tagName !== "A") {
       const a = document.createElement("a");
@@ -285,7 +292,7 @@ function addDetail(key, detail) {
       title = a;
     }
     if (title) {
-      title.href = detail.url;
+      title.href = sourceUrl;
       title.target = "_blank";
       title.rel = "noreferrer";
     }
