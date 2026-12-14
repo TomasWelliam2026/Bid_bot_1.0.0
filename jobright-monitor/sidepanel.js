@@ -270,7 +270,13 @@ function clearStage() {
 
 function addDetail(key, detail) {
   const li = rendered.get(key);
-  if (!li || li.dataset.detailed) return;
+  // Either case leaves the row exactly as it was, with no visible sign a
+  // reading ever came back for it — the two shapes "a job just sits at no
+  // link forever" can take with nothing else wrong. Surfaced on the status
+  // line (the one place still guaranteed to be on screen) since there is no
+  // row left to put it on, or none safe to touch twice.
+  if (!li) return void setStatus(`A job finished reading but its card is gone from the list (${key.split("␟")[0]})`, "err");
+  if (li.dataset.detailed) return void setStatus(`A job's reading arrived twice (${key.split("␟")[0]}) — the first one is what's shown`, "err");
   li.dataset.detailed = "1";
   if (stageEl?.parentNode === li) clearStage();
 
@@ -605,7 +611,14 @@ chrome.runtime.onMessage.addListener((msg) => {
       preflightEl.open = false;
       showPreflightList();
     }
-    queueEl.hidden = !s.draining && !s.pending;
+    // Left up once a run has reported anything at all, rather than only
+    // while draining or pending — this is the one place that says whether
+    // the build queue ever actually started on a job, so a run that looks
+    // stuck with no visible error (a job's own row silently never gets its
+    // detail) is diagnosable from the tally alone: visited stuck at 0 means
+    // drain() never ran for it; visited > 0 with the row still blank points
+    // at JOB_DETAIL reaching the panel for the wrong key instead.
+    if (s.draining || s.pending || s.visited || s.saved || s.skipped || s.generated) queueEl.hidden = false;
     const tally = captureRun
       ? `${s.visited} read and captured`
       : `${s.visited} read · ${s.generated} written · ${s.saved} saved · ${s.skipped} filtered out`;
