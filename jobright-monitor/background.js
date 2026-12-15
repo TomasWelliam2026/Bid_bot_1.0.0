@@ -3612,8 +3612,9 @@ const JOB_READERS = [
     // search for exactly that reason; an h2-only search missed it there,
     // which is what this reader did before — "the tab shows no job yet"
     // even with a job plainly open and its description showing).
-    read: function readLinkedInJob() {
+    read: async function readLinkedInJob() {
       const text = (el) => (el?.innerText || "").trim();
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
       const heading = [...document.querySelectorAll("h1, h2, h3")].find((h) => text(h) === "About the job");
 
       let box = document.querySelector("#job-details");
@@ -3643,10 +3644,26 @@ const JOB_READERS = [
       // already has correctly there. The company's `a[href*="/company/"]`
       // link doesn't have that problem (every layout has at most one, right
       // by the title) so it's always preferred over document.title parsing.
+      // Clicking a card swaps the pane in asynchronously — reading right away
+      // (e.g. Catch Job pressed immediately after the click) can land before
+      // the new job's title link has rendered, confirmed live: an empty
+      // titleLink search right after a click, same page, same job already
+      // showing in the pane once waited for. A clean empty-string read at
+      // that instant would silently fall through to the document.title
+      // fallback below, which is itself still the *previous* job's text (or
+      // the search query, on this layout) at that same instant — giving a
+      // wrong title that isn't even the right fallback. Give the pane a
+      // moment to catch up before deciding there's really no title link.
       const onSearchResultsPane = !!new URLSearchParams(location.search).get("currentJobId");
-      const titleLink = onSearchResultsPane
-        ? [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a))
-        : null;
+      let titleLink = null;
+      if (onSearchResultsPane) {
+        const deadline = Date.now() + 4000;
+        do {
+          titleLink = [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a));
+          if (titleLink) break;
+          await sleep(150);
+        } while (Date.now() < deadline);
+      }
       const companyLink = document.querySelector('a[href*="/company/"]');
       let company = text(companyLink);
       let title = text(titleLink);
