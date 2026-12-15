@@ -36,23 +36,45 @@ class ServerExtLink extends EventEmitter {
     this.lastError = null;
     this.connected = false;
     this._broadcastSeq = 0;
-    this._poll().catch(() => {});
-    this._timer = setInterval(() => this._poll().catch(() => {}), pollMs);
+    this._poll().catch((err) => this._pollFailed(err));
+    this._timer = setInterval(() => this._poll().catch((err) => this._pollFailed(err)), pollMs);
   }
 
   _headers() {
     return { "Content-Type": "application/json", ...(this.adminKey ? { "x-api-key": this.adminKey } : {}) };
   }
 
+  // A poll that throws (network refused/reset, DNS failure, ...) used to be
+  // swallowed with no trace at all -- `connected` just silently kept its
+  // last value, and nothing surfaced for the "Not connected yet" message to
+  // say why, confirmed live against the real app (a profile stuck showing
+  // that forever with zero diagnostic). This is the only place that can see
+  // the actual error, so it's the only place that can record it.
+  _pollFailed(err) {
+    this.lastError = err?.message || String(err);
+    if (this.connected) {
+      this.connected = false;
+      this.emit("status");
+    }
+  }
+
   async _poll() {
     const res = await fetch(`${this.serverUrl}/api/admin/extensions`, { headers: this._headers() });
     const data = await res.json().catch(() => ({}));
     const was = this.connected;
-    this.connected = Boolean((data?.extensions || []).some((entry) => entry.installId === this.installId));
-    if (this.connected !== was) {
+    // A non-OK response (e.g. a bad admin key) still parses as JSON --
+    // `{"ok":false,"error":"..."}" -- so it fell through to the same empty
+    // `[]`-the-roster-is-just-empty path as a healthy "nothing connected"
+    // response, with no distinction between "the key is wrong" and "nothing
+    // is paired." Record the server's own error instead of guessing past it.
+    if (!res.ok || data?.ok === false) {
+      this.connected = false;
+      this.lastError = data?.error || `HTTP ${res.status}`;
+    } else {
+      this.connected = Boolean((data?.extensions || []).some((entry) => entry.installId === this.installId));
       if (this.connected) this.lastError = null;
-      this.emit("status");
     }
+    if (this.connected !== was) this.emit("status");
     if (this.connected) await this._pollBroadcasts();
   }
 
