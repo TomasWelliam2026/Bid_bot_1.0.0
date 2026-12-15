@@ -3628,22 +3628,36 @@ const JOB_READERS = [
       // document.title only reflects the job on a direct /jobs/view/ visit —
       // "AI Data Engineer III | Rimini Street | LinkedIn" there (unread
       // messages put "(3) " in front). On the search-results page's own
-      // two-pane layout it never changes from the search's own query text no
-      // matter which job is open in the pane, confirmed live (document.title
-      // stayed `"data engineer" | LinkedIn` after opening a real posting) —
-      // that silently produced an empty company and the search query itself
-      // as the title. The title there is instead a `/jobs/view/` link inside
-      // the pane (the same address this reader's own url falls back to for
-      // Easy Apply), and the company is always an `a[href*="/company/"]`
-      // link — both confirmed live and used in preference to document.title
-      // whenever they're present.
-      const titleLink = [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a));
+      // two-pane layout (always a currentJobId= URL) it never changes from
+      // the search's own query text no matter which job is open in the pane,
+      // confirmed live (document.title stayed `"data engineer" | LinkedIn`
+      // after opening a real posting) — that silently produced an empty
+      // company and the search query itself as the title. The title there is
+      // instead a `/jobs/view/` link inside the pane (the same address this
+      // reader's own url falls back to for Easy Apply) — but that lookup has
+      // to stay scoped to the two-pane layout: tried against the whole
+      // document it also matches unrelated same-shaped links elsewhere on
+      // the page (a "similar jobs" card, an "I'm interested" button) —
+      // confirmed live on a direct /jobs/view/ visit, where it silently
+      // picked up one of those instead of the real title that document.title
+      // already has correctly there. The company's `a[href*="/company/"]`
+      // link doesn't have that problem (every layout has at most one, right
+      // by the title) so it's always preferred over document.title parsing.
+      const onSearchResultsPane = !!new URLSearchParams(location.search).get("currentJobId");
+      const titleLink = onSearchResultsPane
+        ? [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a))
+        : null;
       const companyLink = document.querySelector('a[href*="/company/"]');
       let company = text(companyLink);
       let title = text(titleLink);
       if (!title || !company) {
         const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
         if (parts.at(-1) === "LinkedIn") parts.pop();
+        // Company already known from the DOM (the common case once the
+        // titleLink lookup above is scoped off): still drop it from the
+        // parts before falling back for the title, so "{title} | {company}"
+        // doesn't end up as the whole fallback title.
+        if (parts.length > 1 && parts.at(-1) === company) parts.pop();
         if (!company) company = parts.length > 1 ? parts.pop() : "";
         if (!title) title = parts.join(" | ").trim();
       }
