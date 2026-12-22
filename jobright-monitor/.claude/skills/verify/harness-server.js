@@ -186,7 +186,8 @@ window.chrome = {
     onUpdated: { addListener(fn) { window.__tabListeners.updated.push(fn); } }
   },
   permissions: { request() { return Promise.resolve(false); }, contains() { return Promise.resolve(false); } },
-  scripting: { executeScript() { return Promise.reject(new Error("no pages to inject into in the harness")); } }
+  scripting: { executeScript() { return Promise.reject(new Error("no pages to inject into in the harness")); } },
+  alarms: { create() {}, onAlarm: { addListener() {} } }
 };
 window.__tabListeners = { activated: [], updated: [] };
 window.__ALICE = {

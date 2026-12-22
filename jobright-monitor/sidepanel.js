@@ -1417,15 +1417,22 @@ function fillForm(settings) {
 }
 
 // A saved "us" shown as the dashboard's own "US" is the same pick, not an edit.
+// A profile-card edit (profileDrafts) has nothing to do with whether the
+// country/role settings themselves ever loaded -- checked first, and on its
+// own terms, so a GET_SETTINGS hiccup (savedSettings still null) can't
+// silently keep Save disabled forever for edits that are otherwise ready to
+// go, confirmed live: the per-card "unsaved" dot is already driven straight
+// off profileDrafts, so it lit up while Save/Revert stayed disabled under
+// the old all-or-nothing check below.
 const isDirty = () => {
+  if (profileDrafts.size > 0) return true;
   if (!savedSettings) return false;
   const now = readForm();
-  const changed = SETTINGS_FIELDS.some((f) =>
+  return SETTINGS_FIELDS.some((f) =>
     f === "country" || f === "role"
       ? matchKey(now[f]) !== matchKey(savedSettings[f])
       : now[f] !== (savedSettings[f] ?? "")
   );
-  return changed || profileDrafts.size > 0;
 };
 
 // Save is only offered when there is something to save, and an unsaved edit
@@ -2203,18 +2210,24 @@ $("stylePreviewClose").addEventListener("click", closePreview);
 // own dashboard tab. A profile that fails to save keeps its edits, so the
 // next Save tries it again.
 saveProfileEl.addEventListener("click", async () => {
-  const patch = readForm();
-
   saveProfileEl.disabled = true;
-  const reply = await send({ type: "SET_SETTINGS", patch });
 
-  if (!reply.ok) {
-    profileStatusEl.className = "hint warn";
-    profileStatusEl.textContent = `Could not save: ${reply.error}`;
-    saveProfileEl.disabled = false;
-    return;
+  // Settings never loaded (a GET_SETTINGS hiccup) -- the country/role
+  // pickers never got filled, so readForm() would send blank values and
+  // wipe out whatever is already stored. Nothing here changed them anyway
+  // (isDirty() only reaches the country/role branch once savedSettings is
+  // set), so there is nothing of theirs to save -- only the profile drafts.
+  if (savedSettings) {
+    const patch = readForm();
+    const reply = await send({ type: "SET_SETTINGS", patch });
+    if (!reply.ok) {
+      profileStatusEl.className = "hint warn";
+      profileStatusEl.textContent = `Could not save: ${reply.error}`;
+      saveProfileEl.disabled = false;
+      return;
+    }
+    savedSettings = reply.settings;
   }
-  savedSettings = reply.settings;
 
   const failed = [];
   for (const [id, draft] of [...profileDrafts]) {
@@ -2232,7 +2245,7 @@ saveProfileEl.addEventListener("click", async () => {
     profileDrafts.delete(id);
   }
 
-  renderChoices(savedSettings.country, savedSettings.role); // echo back what was stored — the cards with it
+  if (savedSettings) renderChoices(savedSettings.country, savedSettings.role); // echo back what was stored — the cards with it
   syncProfileButtons();
 
   if (failed.length) {
