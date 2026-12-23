@@ -14,6 +14,10 @@ const { packager } = require("@electron/packager");
 
 const APP = path.resolve(__dirname, "..");
 const BUILD = path.join(APP, "build");
+// npm run build -- --out <dir>  (or BUILD_OUT=<dir>) builds into a folder of
+// your choosing instead of desktop-app/dist — e.g. to keep two builds apart.
+const outArgIndex = process.argv.indexOf("--out");
+const OUT = outArgIndex !== -1 ? path.resolve(process.argv[outArgIndex + 1]) : process.env.BUILD_OUT ? path.resolve(process.env.BUILD_OUT) : path.join(APP, "dist");
 const EXTENSION_SRC = path.resolve(APP, "..", "jobright-monitor");
 const NAME = "Valiant Sisu Bid Bot";
 
@@ -57,7 +61,7 @@ function writeIcon() {
 
   const [out] = await packager({
     dir: APP,
-    out: path.join(APP, "dist"),
+    out: OUT,
     name: NAME,
     executableName: NAME,
     platform: "win32",

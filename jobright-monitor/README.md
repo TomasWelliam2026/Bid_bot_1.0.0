@@ -89,8 +89,9 @@ for exactly this case.
 ## Dice
 
 The **job board** select under Auto/Manual picks where Auto fetches from:
-Jobright (everything above), Dice, Glassdoor, Indeed or ZipRecruiter. Monster
-is listed but has no fetcher yet, so Start stays off for it.
+Jobright (everything above), CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed
+or ZipRecruiter. Monster is listed but has no fetcher yet, so Start stays off
+for it.
 
 With Dice, Start opens a fixed search (`DICE_SEARCH_URL` in `background.js`:
 full-time, remote, United States, "data engineer") and `content-dice.js` reads
@@ -306,6 +307,107 @@ by its title and wording and by Cloudflare's challenge elements
 (`#challenge-form`, `#challenge-stage`, the `challenges.cloudflare.com`
 frame). The pausing itself lives in `background.js` (`waitForHumanCheck`) and
 works for any board whose content script reports `blocked`.
+
+## GrabJobs
+
+GrabJobs is read like Dice: a search page in a tab, `content-grabjobs.js`
+reads it, and jobs are read on their own page, in a tab of its own. Picking
+GrabJobs shows the same search form as Indeed's, minus **Country** — every
+search stays on GrabJobs' Romania board, the one this was built against.
+**Role** is required; **Where** is a plain city name (no geocoding needed);
+**Remote only** adds GrabJobs' own remote filter. **Job type** and **Posted**
+are applied by GrabJobs client-side, with no URL param for either, so those
+two pickers have no effect on this board.
+
+```
+https://grabjobs.co/romania/jobs?q=data+engineer&a=Bucuresti&tag=remote_job--
+                                  role            where       remote only
+```
+
+`grabJobsSearchUrl` in `background.js` builds this — confirmed against the
+live site: `q` and `a` are exactly what GrabJobs' own "What" and "Where"
+boxes send.
+
+```
+a.link-card                     <- the card, and the job's own link
+  h2                             <- title
+  h3                             <- company
+  span.mx-2.text-sm (1st)        <- job type ("Full Time")
+  span.mx-2.text-sm (2nd)        <- location ("Romania" or a city)
+  p, text starting "Posted "     <- posted date
+```
+
+With no `a.link-card` on the page (a rebuild dropped the class), any
+`a[href*="/job/"]` stands in, flagged as layout drift.
+
+- **Pages.** One search page at a time, as on Dice: a full page reload, not a
+  route change. Once every job on the page is done, the pager's "Next" link
+  is clicked, found inside the pager's own wrapper first, then anywhere on
+  the page.
+- **Job page.** Its own full page, linked straight from the card (no pane, no
+  tab-opened-in-place). The description is everything under the heading that
+  reads "Job Description — <title>" (`h2.card-title`, with any heading
+  matching that text standing in in case of drift).
+- **Bot check.** GrabJobs sits behind Cloudflare too, and can show the same
+  kind of human check as Indeed — a checkbox challenge, not just an
+  auto-passing interstitial. `content-grabjobs.js` reports `blocked` for it by
+  Cloudflare's own DOM markers (locale-independent: GrabJobs' challenge copy
+  showed up in Portuguese and English in testing, by IP and browser locale),
+  and the run pauses exactly as Indeed's does — see "The human check" above.
+
+## CodeMind Jobs
+
+CodeMind Jobs is account-gated (you must be signed in) and keeps its whole
+search in client state — the address bar never changes, no query string, no
+route, however the search or the page changes. So there is no URL for Start
+to open with the search baked in, the way every other board's does. Instead,
+`content-codemind.js` drives the real search form itself — the same boxes
+and dropdowns a person uses — each time the search actually changes, and
+reads jobs beside the list, in the right-hand pane, like Indeed/Glassdoor/
+ZipRecruiter: a card is clicked and its job read there, no tab of its own,
+no navigation at all.
+
+Because of that, this board needed its own plumbing in `background.js`:
+`SOURCES.codemind` is marked `inPageSearch`, so `searchUrl` always answers
+the same fixed page (there being no other URL to give), and each
+`START_STREAM` carries the search itself in its own message — including
+when a run moves on to its next term — rather than relying on the tab
+navigating to a new address, which is how every other board tells its
+content script what to look for. See `startOptionsFor` and the
+`inPageSearch` branch in `nextTermWhenDone`.
+
+```
+li[class*="group/row"]      <- the card, inside the scrollable left-hand list
+  a[href^="/jobs/"]         <- title link; title = its text, link = its href
+  span (leaves)              <- company, salary, badges, skills, posted age,
+                                 match score — read best-effort, by position
+```
+
+- **The search form.** The keyword box (`Search jobs, skills or companies`)
+  and the Location/Work type dropdown triggers are found by `aria-label`
+  (`Work from: …`/`Work type`), not by their current value, so they still
+  match after a different search changed what they show. "New search" is
+  pressed first, clearing whatever a previous run — or the account's own
+  last visit — left selected, before this run's own role, location and
+  Remote are set and Search is pressed. A later `START_STREAM` for the same
+  search (a retry, a reconnect) skips all of this and just resumes scanning;
+  only a search that actually changed re-drives the form.
+- **Not confirmed against the live site: the Work type dropdown's own
+  checkboxes.** They're read out by their label text ("Remote"), since
+  nothing more specific was found on them. If a run's Remote-only setting
+  never seems to take, `ensureRemote` in `content-codemind.js` is the place
+  to adjust.
+- **Pages.** Plain Prev/Next buttons, `button[aria-label="Next page"]`, next
+  to "N / 100" — results are capped at 100 pages of 20, however large the
+  count above the list says.
+- **Job page.** The whole description is one `<section>`: the "About the
+  job" heading's closest section, heading included — "Primary
+  Responsibilities", "Required Qualifications" and the rest are subheadings
+  inside that same section, not sections of their own. "At a glance" (an AI
+  summary) and "Your match" (this account's own skill-overlap score), both
+  shown above it, are not the real description and are left out.
+- **No LinkedIn rule, no bot check.** This is your own account's page, not a
+  third party's search results, so neither applies.
 
 ## What a caught item shows
 

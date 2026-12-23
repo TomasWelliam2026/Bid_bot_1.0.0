@@ -1,4 +1,6 @@
-// Runs on glassdoor.com — declaratively at page load, and injected on demand
+// Runs on glassdoor.com and glassdoor.ca (some country searches, Romania's
+// own included, resolve onto the .ca site instead) — declaratively at page
+// load, and injected on demand
 // by background.js when a tab turns out to have no listener.
 //
 // The Glassdoor counterpart of content.js and content-dice.js, answering the

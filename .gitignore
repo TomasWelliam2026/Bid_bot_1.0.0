@@ -7,3 +7,13 @@ desktop-app/dist/
 # Database
 backend/database/
 desktop-app/build/
+release/
+
+# Runtime logs
+desktop-app/*.log
+desktop-app/app-stdout.log
+desktop-app/app-stderr.log
+
+# Secrets
+backend/.env
+frontend/.env.local

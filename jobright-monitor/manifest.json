@@ -6,19 +6,34 @@
 
   "minimum_chrome_version": "116",
 
-  "permissions": ["storage", "tabs", "scripting", "sidePanel"],
+  "permissions": ["storage", "tabs", "scripting", "sidePanel", "alarms"],
   "host_permissions": [
     "https://jobright.ai/*",
     "https://*.jobright.ai/*",
     "https://www.dice.com/*",
     "https://www.glassdoor.com/*",
+    "https://www.glassdoor.ca/*",
     "https://www.ziprecruiter.com/*",
     "https://*.indeed.com/*",
     "https://himalayas.app/*",
+    "https://grabjobs.co/*",
+    "https://jobs.codemind.site/*",
+    "https://www.linkedin.com/*",
+    "https://workremotely.eu/*",
+    "https://*.workremotely.eu/*",
+    "https://job-boards.greenhouse.io/*",
+    "https://*.ashbyhq.com/*",
+    "https://*.recruitee.com/*",
+    "https://*.teamtailor.com/*",
+    "https://*.breezy.hr/*",
+    "https://apply.remote.com/*",
     "http://localhost/*",
     "http://127.0.0.1/*",
+    "https://*.trycloudflare.com/*",
     "https://api.openai.com/*",
-    "https://mail.google.com/*"
+    "https://mail.google.com/*",
+    "https://chatgpt.com/*",
+    "https://chat.openai.com/*"
   ],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
 
@@ -42,7 +57,7 @@
       "run_at": "document_idle"
     },
     {
-      "matches": ["https://www.glassdoor.com/*"],
+      "matches": ["https://www.glassdoor.com/*", "https://www.glassdoor.ca/*"],
       "js": ["content-glassdoor.js"],
       "run_at": "document_idle"
     },
@@ -54,6 +69,21 @@
     {
       "matches": ["https://*.indeed.com/*"],
       "js": ["content-indeed.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://grabjobs.co/*"],
+      "js": ["content-grabjobs.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://jobs.codemind.site/*"],
+      "js": ["content-codemind.js"],
+      "run_at": "document_idle"
+    },
+    {
+      "matches": ["https://www.linkedin.com/jobs/*"],
+      "js": ["content-linkedin.js"],
       "run_at": "document_idle"
     }
   ],

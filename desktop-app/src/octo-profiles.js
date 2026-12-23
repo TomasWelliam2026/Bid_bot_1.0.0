@@ -1,8 +1,13 @@
 // The Octo Browser profiles running on this PC, for the browser bar. Octo's
 // Local API lists them by id only; the name is in each one's window title,
-// "Sisu-Br-Paulo - Octium". Octo not running is simply none. A profile can only
-// be connected to if it was started with a debug port, and one started from
-// Octo's own window has none, so such a profile is started again from here.
+// "Sisu-Br-Paulo - Octium". Octo not running is simply none.
+//
+// The app connects only to a profile already open: it never starts one, since
+// a browser started outside Octo would go without the profile's proxy. One
+// started from Octo's own window has no debug port, so its remote debugging is
+// switched on by hand in chrome://inspect/#remote-debugging, as Chrome's is.
+// The browser then writes DevToolsActivePort into its own data folder, which
+// its command line names, and that file gives the address to connect to.
 //
 // The profiles ready to launch come from Octo's cloud API, by the token kept in
 // the app's settings: the ones in the folders named in the Browser Profile
@@ -13,18 +18,18 @@ const { execFile } = require("node:child_process");
 
 const OCTO_API = "http://127.0.0.1:58888";
 const API_TIMEOUT_MS = 3000;
-const START_TIMEOUT_MS = 80000;
 const OCTO_CLOUD = "https://app.octobrowser.net";
 const CLOUD_TIMEOUT_MS = 15000;
 const CLOUD_PAGE = 100;
 const CLOUD_MAX_PAGES = 50;
 
-// Window titles by process id.
-function windowTitles(pids) {
+// Window title and command line, by process id.
+function processInfo(pids) {
   if (!pids.length) return Promise.resolve(new Map());
   const script =
-    `Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | ` +
-    "Select-Object Id, MainWindowTitle | ConvertTo-Json -Compress";
+    `Get-Process -Id ${pids.join(",")} -ErrorAction SilentlyContinue | ForEach-Object { ` +
+    "[pscustomobject]@{ Id = $_.Id; Title = $_.MainWindowTitle; " +
+    'CommandLine = (Get-CimInstance Win32_Process -Filter "ProcessId=$($_.Id)").CommandLine } } | ConvertTo-Json -Compress';
   return new Promise((resolve) => {
     execFile(
       "powershell.exe",
@@ -32,7 +37,7 @@ function windowTitles(pids) {
       { windowsHide: true, timeout: 15000 },
       (err, stdout) => {
         try {
-          resolve(new Map([].concat(JSON.parse(stdout)).map((p) => [p.Id, p.MainWindowTitle])));
+          resolve(new Map([].concat(JSON.parse(stdout)).map((p) => [p.Id, p])));
         } catch {
           resolve(new Map());
         }
@@ -52,24 +57,23 @@ async function listOctoProfiles({ api = OCTO_API } = {}) {
   if (!Array.isArray(active)) return [];
 
   const pids = active.map((p) => Number(p.browser_pid)).filter(Boolean);
-  const titles = await windowTitles(pids);
-  return active.map((p) => ({
-    uuid: p.uuid,
-    name: (titles.get(p.browser_pid) || "").replace(/ - Octium$/, "") || `Profile ${String(p.uuid).slice(0, 6)}`,
-    wsEndpoint: p.ws_endpoint || null
-  }));
+  const info = await processInfo(pids);
+  return Promise.all(
+    active.map(async (p) => {
+      const proc = info.get(p.browser_pid) || {};
+      return {
+        uuid: p.uuid,
+        name: String(proc.Title || "").replace(/ - Octium$/, "") || `Profile ${String(p.uuid).slice(0, 6)}`
+      };
+    })
+  );
 }
 
-async function startOctoProfile(uuid, { api = OCTO_API } = {}) {
-  const res = await fetch(`${api}/api/profiles/start`, {
-    method: "POST",
-    headers: { "content-type": "application/json" },
-    body: JSON.stringify({ uuid, headless: false, debug_port: true, only_local: true, timeout: 60 }),
-    signal: AbortSignal.timeout(START_TIMEOUT_MS)
-  });
-  const body = await res.json().catch(() => ({}));
-  if (!res.ok) throw new Error(body.error || body.detail || `Octo Browser answered ${res.status}`);
-  return body;
+// The --user-data-dir of a command line. Octo quotes the whole switch,
+// "--user-data-dir=C:\...\Octo Browser\tmp\19db1ca1", as its path has a space.
+function dataDirOf(commandLine) {
+  const m = /"--user-data-dir=([^"]+)"|--user-data-dir="([^"]+)"|--user-data-dir=(\S+)/.exec(commandLine || "");
+  return m ? m[1] || m[2] || m[3] : null;
 }
 
 async function cloudGet(api, token, path) {
@@ -87,6 +91,14 @@ async function cloudGet(api, token, path) {
 // A profile's folder, as the API gives it: its id or name, an object, or null.
 const folderKeys = ({ folder }) =>
   (folder && typeof folder === "object" ? [folder.uuid, folder.name] : [folder]).filter(Boolean).map((k) => String(k).toLowerCase());
+
+// Every folder Octo's cloud API knows of, for this token — the Browser
+// Profile panel's Folder names field offers these, rather than asking for a
+// name typed by hand and matched against this same list.
+async function listAllFolders({ token, api = OCTO_CLOUD } = {}) {
+  const { data = [] } = await cloudGet(api, token, "/folders");
+  return data.map((f) => ({ uuid: f.uuid, name: f.name })).sort((a, b) => a.name.localeCompare(b.name));
+}
 
 // { profiles: [{ uuid, name }], missing: names no folder has }
 async function listFolderProfiles({ token, folders, api = OCTO_CLOUD }) {
@@ -115,4 +127,4 @@ async function listFolderProfiles({ token, folders, api = OCTO_CLOUD }) {
   return { profiles, missing };
 }
 
-module.exports = { listOctoProfiles, startOctoProfile, listFolderProfiles };
+module.exports = { listOctoProfiles, listFolderProfiles, listAllFolders, dataDirOf };

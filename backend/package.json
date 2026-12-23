@@ -6,9 +6,10 @@
   "type": "module",
   "main": "src/server.js",
   "scripts": {
-    "start": "node src/server.js",
-    "dev": "node --watch src/server.js",
-    "reindex": "node src/reindex.js"
+    "start": "node --env-file-if-exists=.env src/server.js",
+    "dev": "node --watch --env-file-if-exists=.env src/server.js",
+    "reindex": "node src/reindex.js",
+    "migrate-sqlite": "node --env-file-if-exists=.env src/migrate-sqlite.js"
   },
   "engines": {
     "node": ">=22.5"
@@ -16,6 +17,7 @@
   "dependencies": {
     "cors": "^2.8.5",
     "express": "^4.21.2",
-    "jspdf": "^4.2.1"
+    "jspdf": "^4.2.1",
+    "ws": "^8.23.1"
   }
 }

@@ -2,6 +2,65 @@
 // and persists everything the panel streams so the panel can be reopened
 // without losing the list.
 
+// The desktop app's own local socket (bridge.js) is gone — every browser
+// profile talks to the backend server only now (see server-link.js).
+// GENERATE_MANUAL and PREFLIGHT_CHECKLIST used to be relayed to the desktop
+// app over that socket, which did the duplicate check / resume build / save
+// (and, for preflight, the collector/profile/ChatGPT checks) itself. Both now
+// run right here instead, the same way the feed's own generate-and-save
+// already does (generateResume/checkExisting/saveJob below) — there is no
+// socket left to relay them over, and nothing about that orchestration ever
+// needed the app specifically, now that GENERATE_CONTENT's own key/prompt
+// resolution lives on the backend (see server-link.js, sendServerRequest).
+// A second, independent socket straight to the backend server (see
+// server-link.js) — GENERATE_CONTENT and the ChatGPT API key live only
+// there.
+import { sendAppRequest as sendServerRequest, sendServerBroadcast } from "./server-link.js";
+
+// MV3 kills an idle service worker ~30s after its last event — an open
+// WebSocket by itself does not count as activity, so server-link.js's
+// connection would silently die (and, with Chrome in no hurry to relaunch
+// the worker, stay dead) the moment nothing else was happening. This repeating
+// alarm is the fix: Chrome wakes the worker to fire it even after it was
+// killed, and server-link.js's own onAlarm listener (named "bidbot-keepalive",
+// to match) reconnects right there if the socket isn't open. Previously this
+// alarm was created by bridge.js, which owned the connection to the desktop
+// app's own local socket — now that bridge.js is gone, nothing created it at
+// all, so server-link.js's listener for it never fired and the connection
+// simply never came back once the worker went idle. chrome.alarms enforces a
+// 1-minute floor on a repeating alarm, so the gap is never more than ~1
+// minute of actually being unreachable.
+chrome.alarms.create("bidbot-keepalive", { periodInMinutes: 1 });
+
+// bridge-setup.js opens a port of this same name from the side panel, meant
+// to hold the worker alive continuously for as long as the panel is open
+// (tighter than the alarm's 1-minute floor above). A Port with nobody
+// accepting it on this end is dropped by Chrome almost immediately, so
+// without this listener that port did nothing — the panel being open never
+// actually prevented the idle kill. No message ever flows over it; its mere
+// connected state is the whole point.
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== "bidbot-keepalive") return;
+});
+
+// Force Stop needs to cancel a Manual Generate run in flight — a slow
+// collector, a stuck ChatGPT tab — which plain Stop can't reach (Stop only
+// ever touched the feed tab and the visit queue). Every cancellable call
+// goes through trackedSignal() so abortInFlightRequests() below can reach
+// all of them at once.
+const inFlightRequests = new Set();
+
+function trackedSignal() {
+  const controller = new AbortController();
+  inFlightRequests.add(controller);
+  return { signal: controller.signal, done: () => inFlightRequests.delete(controller) };
+}
+
+function abortInFlightRequests() {
+  for (const controller of inFlightRequests) controller.abort();
+  inFlightRequests.clear();
+}
+
 const ORIGINS = ["https://jobright.ai", "https://www.jobright.ai"];
 const TARGET = `${ORIGINS[0]}/jobs/recommend`;
 const RECOMMEND_PATTERNS = ORIGINS.map((o) => `${o}/jobs/recommend*`);
@@ -27,7 +86,12 @@ const SOURCES = {
   glassdoor: {
     name: "Glassdoor",
     searched: true,
-    patterns: ["https://www.glassdoor.com/Job/*"],
+    // glassdoor.com can land a search on a country-TLD site instead
+    // (confirmed: Romania's own real search resolves on glassdoor.ca, not
+    // glassdoor.com) -- without that domain here too, the page loads but
+    // this board's own content script never runs on it, so the search looks
+    // like it did nothing.
+    patterns: ["https://www.glassdoor.com/Job/*", "https://www.glassdoor.ca/Job/*"],
     script: "content-glassdoor.js",
     searchUrl: (search) => glassdoorSearchUrl(search),
     // Two-pane layout: clicking a card fills the right-hand pane in place, so
@@ -72,6 +136,50 @@ const SOURCES = {
     // Each job is read on the search page, by clicking its card; no tab is
     // ever opened for one — see readInPane.
     readsInPane: true
+  },
+  // GrabJobs' Romania board. Read like Dice: a search page in a tab, the
+  // pager's Next once a page is done, each job's description read on its own
+  // page, in a tab of its own — see grabJobsSearchUrl.
+  grabjobs: {
+    name: "GrabJobs",
+    searched: true,
+    patterns: ["https://grabjobs.co/romania/jobs*"],
+    script: "content-grabjobs.js",
+    searchUrl: (search) => grabJobsSearchUrl(search),
+    nextPage: true
+  },
+  // CodeMind Jobs: an account-gated board with no search of its own in the
+  // address — every search lives in the page's own client state, never the
+  // URL, so searchUrl always answers the same fixed page; content-codemind.js
+  // drives the real search form itself, from the search carried in each
+  // START_STREAM's own message (see inPageSearch and startOptionsFor).
+  // Two-pane, like Indeed/Glassdoor/ZipRecruiter: a card is clicked and its
+  // job read beside the list, no tab of its own.
+  codemind: {
+    name: "CodeMind Jobs",
+    searched: true,
+    patterns: ["https://jobs.codemind.site/*"],
+    script: "content-codemind.js",
+    searchUrl: () => "https://jobs.codemind.site/",
+    inPageSearch: true,
+    readsInPane: true,
+    nextPage: true
+  },
+  // LinkedIn: two-pane, like Indeed/Glassdoor/ZipRecruiter — a card is
+  // clicked and its job read beside the list, no tab of its own. Its own
+  // real catch is unlike every other board here, though: a card's link never
+  // resolves as the job's page, and even the job's own linkedin.com address
+  // is never where the job actually lives — content-linkedin.js decodes the
+  // real employer-site URL straight out of the "Apply on company website"
+  // link's own href; see its header comment.
+  linkedin: {
+    name: "LinkedIn",
+    searched: true,
+    patterns: ["https://www.linkedin.com/jobs/search-results/*"],
+    script: "content-linkedin.js",
+    searchUrl: (search) => linkedinSearchUrl(search),
+    readsInPane: true,
+    nextPage: true
   }
 };
 
@@ -83,6 +191,22 @@ const FEED_PATTERNS = Object.values(SOURCES).flatMap((s) => s.patterns);
 
 // A job carries the board it came from; Jobright's cards predate the field.
 const sourceOf = (job) => SOURCES[job?.source] || SOURCES.jobright;
+
+// The job's own real address, for the two boards whose cards carry no link
+// that resolves as one (see content-ziprecruiter.js and content-linkedin.js):
+// known only once the job has actually been read.
+//   - LinkedIn: never its own linkedin.com address even once read — the real
+//     destination content-linkedin.js decodes out of the "Apply on company
+//     website" link (detail.applyUrl); detail.url (LinkedIn's own address,
+//     for an Easy Apply posting with nothing to decode) is the fallback.
+//   - ZipRecruiter: detail.url, the address the browser is left on once the
+//     card's description comes up — see readInPane there.
+// Every other board's own card link (job.href) is used as-is.
+function catchUrlOf(job, detail) {
+  if (job.source === "linkedin") return detail?.applyUrl || detail?.url || job.href || "";
+  if (job.source === "ziprecruiter") return detail?.url || job.href || "";
+  return job.href || detail?.url || "";
+}
 
 const feedTabIds = async () =>
   (await chrome.tabs.query({ url: FEED_PATTERNS })).map((t) => t.id).filter((id) => typeof id === "number");
@@ -164,36 +288,35 @@ const RESUME_STYLES = {
 
 const DEFAULT_RESUME_STYLE = "DE-1";
 
-// Styles added from the panel belong to the profile they were added under:
-// a name and the template's HTML, typed or pasted into that profile's editor
-// — not a file — and offered to that profile alone. The built-in
-// RESUME_STYLES are every profile's. An extension cannot write into its own
-// install directory at runtime, so the HTML is kept in chrome.storage.local
-// instead, by profile id and style name: { [profileId]: { [name]: { html } } }.
-async function getProfileStyles(profileId) {
-  const { profileStyles = {} } = await chrome.storage.local.get("profileStyles");
-  return profileStyles[profileId] || {};
+// Styles added from the panel are shared by every profile: a name and the
+// template's HTML, typed or pasted into any profile's editor — not a file —
+// and offered to every profile alike, the same as the built-in
+// RESUME_STYLES. An extension cannot write into its own install directory at
+// runtime, so the HTML is kept in chrome.storage.local instead, by style
+// name: { [name]: { html } }. `profileId` is accepted (and ignored) so every
+// caller — one style editor per profile — can keep passing it.
+async function getProfileStyles(_profileId) {
+  const { customStyles = {} } = await chrome.storage.local.get("customStyles");
+  return customStyles;
 }
 
-async function setProfileStyles(profileId, styles) {
-  const { profileStyles = {} } = await chrome.storage.local.get("profileStyles");
-  profileStyles[profileId] = styles;
-  await chrome.storage.local.set({ profileStyles });
+async function setProfileStyles(_profileId, styles) {
+  await chrome.storage.local.set({ customStyles: styles });
 }
 
 const listCustomStyles = (styles) => Object.keys(styles).map((name) => ({ name }));
 
-// Added styles used to be one list for the whole extension, under
-// "customStyles". Each profile there is now given its own copy of that list,
-// so every profile still has every style it could pick before; the shared
-// list is then emptied, so this happens once. Profiles added to the dashboard
-// later start with the built-in styles only.
+// Styles used to belong to the profile they were added under, kept per
+// profile id in "profileStyles". They are shared by every profile now, so
+// each profile's own list is folded into the one shared "customStyles" list
+// — a profile's own name wins over one added earlier under another profile
+// — and the per-profile list is then emptied, so this happens once.
 async function migrateLegacyStyles(profiles) {
-  const { customStyles } = await chrome.storage.local.get("customStyles");
-  if (!customStyles || !Object.keys(customStyles).length || !profiles.length) return;
-  const { profileStyles = {} } = await chrome.storage.local.get("profileStyles");
-  for (const p of profiles) profileStyles[p.id] = { ...customStyles, ...(profileStyles[p.id] || {}) };
-  await chrome.storage.local.set({ profileStyles, customStyles: {} });
+  const { profileStyles } = await chrome.storage.local.get("profileStyles");
+  if (!profileStyles || !Object.keys(profileStyles).length) return;
+  const { customStyles = {} } = await chrome.storage.local.get("customStyles");
+  for (const p of profiles) Object.assign(customStyles, profileStyles[p.id] || {});
+  await chrome.storage.local.set({ customStyles, profileStyles: {} });
 }
 
 // The holes buildResumeHtml cannot do without, matched the same way — a
@@ -211,8 +334,8 @@ function missingHoles(html) {
   return missing;
 }
 
-// A name already added to this profile replaces that style — the editor's
-// Update.
+// A name already added by any profile replaces that style — the editor's
+// Update — and the replacement is then shared by every profile too.
 async function addCustomStyle(profileId, name, html) {
   name = String(name || "").trim().slice(0, 40);
   if (!name) throw new Error("the style needs a name");
@@ -229,8 +352,8 @@ async function addCustomStyle(profileId, name, html) {
   return { name, replaced, styles: listCustomStyles(styles) };
 }
 
-// A style's template as text, built-in or one of this profile's — what the
-// profile's editor starts from when a listed style is copied into it.
+// A style's template as text, built-in or one added by any profile — what
+// the profile's editor starts from when a listed style is copied into it.
 async function getStyleHtml(profileId, name) {
   return { name, builtin: Object.hasOwn(RESUME_STYLES, name), html: await loadTemplate(name, profileId) };
 }
@@ -240,12 +363,16 @@ async function removeCustomStyle(profileId, name) {
   delete styles[name];
   await setProfileStyles(profileId, styles);
 
-  // The profile, if it was using it, goes back to the default rather than
-  // quietly falling back on every job. Best effort: with the collector
-  // unreachable, loadTemplate's own fallback still covers it.
+  // Every profile picking it, not just this one — the style is shared by
+  // all of them — goes back to the default rather than quietly falling back
+  // on every job. Best effort: with the collector unreachable, loadTemplate's
+  // own fallback still covers it.
   const list = await listProfiles();
-  const profile = list.ok && list.profiles.find((p) => p.id === profileId);
-  if (profile?.resume?.style === name) await updateProfile(profileId, { resumeStyle: "" });
+  if (list.ok) {
+    for (const profile of list.profiles) {
+      if (profile?.resume?.style === name) await updateProfile(profile.id, { resumeStyle: "" });
+    }
+  }
   return { styles: listCustomStyles(styles) };
 }
 
@@ -265,6 +392,16 @@ async function removeCustomStyle(profileId, name) {
 const SETTINGS_DEFAULTS = {
   apiKey: "",
   model: "gpt-4o-mini",
+
+  // "api" asks OpenAI's Chat Completions endpoint with apiKey/model, as
+  // always. "auto" instead drives ChatGPT itself in a browser tab, picking
+  // chatgptModel from ChatGPT's own model picker — see "ChatGPT, driven as a
+  // tab" below.
+  aiMethod: "api",
+  // Chat and Work are two different ways to start a new ChatGPT session,
+  // each with its own set of models (chatgptModel) to pick from.
+  chatgptSession: "chat",
+  chatgptModel: "",
 
   // Which profiles a caught job gets resumes for: every dashboard tab with
   // this Country (C) and this Role. Both are needed — blank picks none.
@@ -426,6 +563,17 @@ async function openFeedTab(source = SOURCES.jobright, url = source.url) {
     const onTarget = source === SOURCES.jobright || existing.url === url;
     await chrome.tabs.update(existing.id, onTarget ? { active: true } : { active: true, url });
     await chrome.windows.update(existing.windowId, { focused: true }).catch(() => {});
+    // A same-URL reuse (onTarget) never navigates, so the document — and
+    // whatever content script was injected into it at its last real page
+    // load — stays exactly as it was. An extension reload does not change
+    // that: the running script's own `window.__…Loaded` guard keeps a fresh
+    // re-injection from doing anything, so a tab left open across an
+    // extension update would silently keep running the old script forever,
+    // with no error (it looks fine from inside — just outdated). A reload
+    // forces a real navigation, so the current on-disk script always runs;
+    // cookies/login survive a reload, so the "keep the session warm" intent
+    // above is unaffected.
+    if (onTarget) await chrome.tabs.reload(existing.id);
     if (!onTarget || existing.status !== "complete") await waitForComplete(existing.id);
     feedTabId = existing.id;
     return existing.id;
@@ -618,10 +766,33 @@ const DETAIL_LOAD_TIMEOUT = 25000;
 // Note the manifest grants "http://localhost/*", not ".../localhost:4500/*" —
 // Chrome match patterns cannot carry a port, and the portless form covers
 // every port on that host.
-const API_BASE = "http://localhost:4500";
-const CHECK_ENDPOINT = `${API_BASE}/get-item`;
-const SAVE_ENDPOINT = `${API_BASE}/save-data`;
-const USERS_ENDPOINT = `${API_BASE}/api/users`;
+//
+// The backend's own URL -- the same "Backend URL" field server-link.js's
+// socket connects to (chrome.storage.local's serverLinkUrl, set from the
+// side panel's Connector bar), so these plain REST calls follow wherever
+// that's pointed (the collector's own machine, or a tunnel URL, once
+// deployed) instead of a value hand-edited into this file. Defaults to the
+// collector's own machine until a Backend URL is set.
+let apiBase = "http://localhost:4500";
+chrome.storage.local.get("serverLinkUrl").then(({ serverLinkUrl }) => {
+  if (serverLinkUrl) apiBase = serverLinkUrl.replace(/\/+$/, "");
+});
+// Optional: the CDP-sandbox engine's chrome.* shim (desktop-app/src/chrome-api.js,
+// used by this app's non-extension profiles) does not implement
+// storage.onChanged -- there, apiBase just stays at whatever the one-time
+// get() above read. A real installed extension always has it.
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === "local" && "serverLinkUrl" in changes) {
+    apiBase = (changes.serverLinkUrl.newValue || "http://localhost:4500").replace(/\/+$/, "");
+  }
+});
+// Set once the collector has its own API_KEY -- every request below is
+// refused with 401 otherwise.
+const API_KEY = "ebd0ddee62067222c8fd0b8159248c11b5cef60624e25acd";
+const COLLECTOR_HEADERS = API_KEY ? { "x-api-key": API_KEY } : {};
+const checkEndpoint = () => `${apiBase}/get-item`;
+const saveEndpoint = () => `${apiBase}/save-data`;
+const usersEndpoint = () => `${apiBase}/api/users`;
 const SAVE_TIMEOUT_MS = 10000;
 
 const queue = [];
@@ -1102,12 +1273,21 @@ const INDEED_JOB_TYPES = new Set(["fulltime", "parttime", "contract", "internshi
 // Indeed's attribute key for remote jobs.
 const INDEED_REMOTE = "DSQF7";
 
-// What the panel asked to search for, with anything unusable dropped.
+// What the panel asked to search for, with anything unusable dropped. Shared
+// by every searched board (Dice/Glassdoor/ZipRecruiter/Himalayas/Indeed), not
+// just Indeed, despite the name -- country used to be clamped against
+// INDEED_COUNTRIES here regardless of which board was actually running, so
+// picking Romania (an INDEED_COUNTRIES entry Indeed itself doesn't have) for
+// a Glassdoor search was silently rewritten to "US" before glassdoorSearchUrl
+// ever saw it: "set to Romania in the bot app, but the filter wasn't
+// applied." Each board's own searchUrl already validates/falls back on its
+// own supported list (indeedSearchUrl's below included) -- this only needs
+// to keep the value a short, safe token.
 function indeedSearchOf(raw) {
   const s = raw && typeof raw === "object" ? raw : {};
   return {
     role: String(s.role || "").trim().slice(0, 200),
-    country: Object.hasOwn(INDEED_COUNTRIES, s.country) ? s.country : "US",
+    country: String(s.country || "US").trim().slice(0, 10).toUpperCase() || "US",
     location: String(s.location || "").trim().slice(0, 200),
     jobType: INDEED_JOB_TYPES.has(s.jobType) ? s.jobType : "",
     postedDays: Math.max(0, Math.min(30, Math.floor(Number(s.postedDays) || 0))),
@@ -1122,13 +1302,42 @@ function indeedSearchOf(raw) {
 // so this is the same search as typing into them and pressing Find jobs. fromage
 // the days since posting, and sc the remote and job-type filters together.
 function indeedSearchUrl(search) {
-  const url = new URL(`https://${INDEED_COUNTRIES[search.country]}.indeed.com/jobs`);
+  const sub = INDEED_COUNTRIES[search.country] || INDEED_COUNTRIES.US;
+  const url = new URL(`https://${sub}.indeed.com/jobs`);
   url.searchParams.set("q", search.role);
   if (search.location) url.searchParams.set("l", search.location);
   if (search.postedDays) url.searchParams.set("fromage", String(search.postedDays));
   const filters = (search.remote ? `attr(${INDEED_REMOTE})` : "") + (search.jobType ? `jt(${search.jobType})` : "");
   if (filters) url.searchParams.set("sc", `0kf:${filters};`);
   url.searchParams.set("sort", "date");
+  return url.href;
+}
+
+// LinkedIn's own display names for the countries every other board's
+// searchUrl already covers — just the text its own location box accepts.
+const LINKEDIN_COUNTRIES = {
+  US: "United States", GB: "United Kingdom", CA: "Canada", AU: "Australia", IN: "India",
+  DE: "Germany", FR: "France", IE: "Ireland", NL: "Netherlands", ES: "Spain", IT: "Italy",
+  PL: "Poland", SE: "Sweden", CH: "Switzerland", BE: "Belgium", AT: "Austria", PT: "Portugal",
+  SG: "Singapore", JP: "Japan", PH: "Philippines", AE: "United Arab Emirates", ZA: "South Africa",
+  NZ: "New Zealand", BR: "Brazil", MX: "Mexico", RO: "Romania"
+};
+
+// LinkedIn's own search address, as its keyword box and location box write
+// it. Confirmed live, same gap found on Glassdoor: a plain, unquoted keyword
+// matches far too loosely, so the role is quoted the way LinkedIn's own box
+// writes a quoted term. Also confirmed live: with Remote checked and a whole
+// country (not a city) as the location, LinkedIn folds "remote" into the
+// keyword text itself rather than its separate Workplace type / f_WT facet —
+// checking that filter on a Romania search left the box reading
+// `"data engineer" remote` and the URL carrying no f_WT param at all, so that
+// facet is not used here either.
+function linkedinSearchUrl(search) {
+  const url = new URL("https://www.linkedin.com/jobs/search-results/");
+  const role = `"${search.role}"`;
+  url.searchParams.set("keywords", search.remote ? `${role} remote` : role);
+  url.searchParams.set("location", search.location || LINKEDIN_COUNTRIES[search.country] || LINKEDIN_COUNTRIES.US);
+  if (search.postedDays) url.searchParams.set("f_TPR", `r${search.postedDays * 86400}`);
   return url.href;
 }
 
@@ -1179,19 +1388,86 @@ function zipRecruiterSearchUrl(search) {
   return url.href;
 }
 
-// Glassdoor's own search address, across the United States. Its jobs.htm form
-// forwards here too, but loses the filters on the way. The numbers are where
-// the location and the keyword sit in the path. A city would need Glassdoor's
-// own code for it, so the panel's Where is not used here.
-const GLASSDOOR_LOCATION = "united-states";
+// Glassdoor's own search address, picked by the panel's Country — keep in
+// step with #searchCountry in sidepanel.html. Its jobs.htm form forwards here
+// too, but loses the filters on the way. The numbers are where the location
+// and the keyword sit in the path. A city would need Glassdoor's own location
+// id for it, which this doesn't have, so the panel's Where still isn't used —
+// only Country narrows it, to that whole country's postings.
+const GLASSDOOR_COUNTRIES = {
+  US: "united-states", GB: "united-kingdom", CA: "canada", AU: "australia", IN: "india",
+  DE: "germany", FR: "france", IE: "ireland", NL: "netherlands", ES: "spain", IT: "italy",
+  PL: "poland", SE: "sweden", CH: "switzerland", BE: "belgium", AT: "austria", PT: "portugal",
+  SG: "singapore", JP: "japan", PH: "philippines", AE: "united-arab-emirates", ZA: "south-africa",
+  NZ: "new-zealand", BR: "brazil", MX: "mexico"
+};
+// Glassdoor resolves these not by a plain path slug (the IL segment above)
+// but by a numeric location id, carried both inline (_IN{id}) and as its own
+// locId/locT query params -- confirmed against a real glassdoor.ca search
+// for Romania (locId=203, locT=N; "N" is Glassdoor's own type code for a
+// nation/country-level location, as opposed to a city or state). Without an
+// entry here, search.country silently fell back to GLASSDOOR_COUNTRIES.US
+// below -- a Romania search ran as a US search with nothing to say so.
+const GLASSDOOR_COUNTRY_IDS = {
+  RO: { slug: "romania", locId: 203, locT: "N" }
+};
+const glassdoorSlug = (s) => s.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
 function glassdoorSearchUrl(search) {
-  const keyword = search.role.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const start = GLASSDOOR_LOCATION.length + 1;
-  const url = new URL(
-    `https://www.glassdoor.com/Job/${GLASSDOOR_LOCATION}-${keyword}-jobs-SRCH_IL.0,${GLASSDOOR_LOCATION.length}_KO${start},${start + keyword.length}.htm`
-  );
+  const byId = GLASSDOOR_COUNTRY_IDS[search.country];
+  let url;
+  if (byId) {
+    // Confirmed live against glassdoor.com, twice over:
+    //  1. remoteWorkType=1 returns 0 results no matter the role for a byId
+    //     (locId/locT) country search -- it silently doesn't combine with
+    //     IN{locId}-style location search the way it does with a plain
+    //     location slug.
+    //  2. Folding "remote" into the keyword as one plain phrase ("remote
+    //     data engineer") avoids that zero, but matches far too loosely --
+    //     257 results for Romania, many not data-engineer roles at all
+    //     (Data Scientist, Java Backend Engineer...). Glassdoor's own
+    //     quoted, comma-separated multi-term syntax -- what the location
+    //     bar itself writes as "remote", "data engineer" -- is what
+    //     actually narrows it down (27 results, all genuinely matching):
+    //     each term quoted and slugified on its own, joined by %2C- (a
+    //     literal ,- between the closing and opening quote marks).
+    const terms = (search.remote ? ["remote", search.role] : [search.role]).map(glassdoorSlug).filter(Boolean);
+    const keyword = terms.length > 1 ? terms.map((t) => `%22${t}%22`).join("%2C-") : terms[0];
+    // Decoded character length of that keyword segment -- the KO range
+    // Glassdoor's own URL expects is in characters, not percent-encoding.
+    const keywordLen =
+      terms.length > 1 ? terms.reduce((n, t) => n + t.length + 2, 0) + (terms.length - 1) * 2 : terms[0].length;
+    const start = byId.slug.length + 1;
+    url = new URL(
+      `https://www.glassdoor.com/Job/${byId.slug}-${keyword}-jobs-SRCH_IL.0,${byId.slug.length}_IN${byId.locId}_KO${start},${start + keywordLen}.htm`
+    );
+    url.searchParams.set("locId", String(byId.locId));
+    url.searchParams.set("locT", byId.locT);
+  } else {
+    const keyword = glassdoorSlug(search.role);
+    const location = GLASSDOOR_COUNTRIES[search.country] || GLASSDOOR_COUNTRIES.US;
+    const start = location.length + 1;
+    url = new URL(
+      `https://www.glassdoor.com/Job/${location}-${keyword}-jobs-SRCH_IL.0,${location.length}_KO${start},${start + keyword.length}.htm`
+    );
+  }
   if (search.postedDays) url.searchParams.set("fromAge", String(search.postedDays));
-  if (search.remote) url.searchParams.set("remoteWorkType", "1");
+  if (search.remote && !byId) url.searchParams.set("remoteWorkType", "1");
+  return url.href;
+}
+
+// GrabJobs' own search address, as its search box and Remote filter write it:
+//   /romania/jobs?q=data+engineer&a=Bucuresti&tag=remote_job--
+// q and a are the board's own two search boxes, "What" and "Where" — a plain
+// city name, no geocoding needed (confirmed against the live site). GrabJobs
+// has no country picker in the panel: every search stays on its Romania
+// board, the one this was built for. Its Job Type and Posted filters are
+// applied client-side, with no matching URL params, so they are not sent —
+// the panel's Job Type and Posted pickers have no effect on this board.
+function grabJobsSearchUrl(search) {
+  const url = new URL("https://grabjobs.co/romania/jobs");
+  url.searchParams.set("q", search.role);
+  if (search.location) url.searchParams.set("a", search.location);
+  if (search.remote) url.searchParams.set("tag", "remote_job--");
   return url.href;
 }
 
@@ -1272,6 +1548,16 @@ function searchPageUrl(source, search, term) {
   return source.url;
 }
 
+// The options START_STREAM is sent, scoped to one term, for a board whose
+// search lives in the message rather than in the page's own address — an
+// `inPageSearch` board (CodeMind: see its content script). Every other board
+// reads its term from the URL `searchPageUrl` already built, so the message
+// itself is passed through unchanged for them.
+function startOptionsFor(source, search, term, base) {
+  if (!source.inPageSearch || !search) return base;
+  return { ...base, search: { ...search, role: term } };
+}
+
 // The run's search terms, in order, and which one it is on.
 let runSearch = null;
 let runTerms = [];
@@ -1320,6 +1606,10 @@ async function nextTermWhenDone() {
 
     if (source.api) {
       await readApiPage(source, signal);
+    } else if (source.inPageSearch) {
+      // No page of its own to navigate to for the next term: the same
+      // document is told to search again, in place — see startOptionsFor.
+      await streamFeed(feedTabId, source, startOptionsFor(source, runSearch, term, runOptions), signal);
     } else {
       await chrome.tabs.update(feedTabId, { url: searchPageUrl(source, runSearch, term) });
       await waitForPageChange(feedTabId, tab.url, signal);
@@ -1384,9 +1674,9 @@ async function addCapture(job, detail) {
     board: SOURCES[job.source]?.name || SOURCES[runSource]?.name || job.source || "",
     company: job.company || detail?.company || "",
     title: job.title || detail?.title || "",
-    // ZipRecruiter's card link does not reliably open the job; the address it
-    // was read at does — the same choice saveJob makes.
-    url: (job.source === "ziprecruiter" && detail?.url) || job.href || detail?.url || "",
+    // ZipRecruiter's and LinkedIn's own card links never resolve as the
+    // job's real page — see catchUrlOf, the same choice saveJob makes.
+    url: catchUrlOf(job, detail),
     location: job.location || detail?.location || "",
     description: htmlToText(detail?.descriptionHtml) || detail?.descriptionText || "",
     note: detail?.ok
@@ -1423,6 +1713,12 @@ function broadcast(message) {
   // Only the panel listens; it is closed most of the time, and "no receiving
   // end" is the expected outcome, not an error.
   chrome.runtime.sendMessage(message).catch(() => {});
+  // A bot app driving this profile through the server relay has no local
+  // chrome.runtime to hear the line above -- this is its only path to the
+  // same broadcast (see server-link.js's sendServerBroadcast and
+  // server.js's queueExtBroadcast). A no-op when not connected to the
+  // server at all.
+  sendServerBroadcast(message);
 }
 
 // The job the queue is working on and which step it is at, so the panel can
@@ -1499,7 +1795,7 @@ async function drain() {
             (p) => (!job.profileIds || job.profileIds.includes(p.id)) && !done.has(p.id)
           );
           for (const profile of todo) {
-            const result = await buildFor(job, detail, selection.settings, profile, signal);
+            const result = await buildFor(job, detail, profile, signal);
             if (result.stopped) {
               detail.stopped = true;
               break;
@@ -1559,9 +1855,9 @@ async function drain() {
 // rather than stored half-done, which also means /get-item still reports it
 // missing on that tab, so the next run picks it up and tries again.
 // `{ stopped: true }` when Stop cut it short, with nothing counted.
-async function buildFor(job, detail, settings, profile, signal) {
+async function buildFor(job, detail, profile, signal) {
   const onStage = (stage) => setStage(job, stage, profile.name);
-  const resume = await generateResume(writerFor(settings, profile), detail, signal, onStage);
+  const resume = await generateResume(profile, detail, signal, onStage);
   if (resume.stopped) return { stopped: true };
 
   const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
@@ -1587,7 +1883,7 @@ async function postJson(url, body, signal) {
 
   const res = await fetch(url, {
     method: "POST",
-    headers: { "Content-Type": "application/json" },
+    headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
     body: JSON.stringify(body),
     signal: abort
   });
@@ -1624,7 +1920,7 @@ async function checkExisting(job, signal, profiles) {
   for (const profile of profiles) {
     try {
       const { res, data } = await postJson(
-        CHECK_ENDPOINT,
+        checkEndpoint(),
         // The same `user` saveJob sends, so the check looks on the tab the
         // save would land on.
         { company: job.company, job_title: job.title, user: profile.name },
@@ -1635,7 +1931,7 @@ async function checkExisting(job, signal, profiles) {
     } catch (err) {
       if (signal?.aborted) return { ok: false, stopped: true, pending: [], existing: [] };
       pending.push(profile);
-      errors.push(`${profile.name}: ${describeFetchError(err, CHECK_ENDPOINT)}`);
+      errors.push(`${profile.name}: ${describeFetchError(err, checkEndpoint())}`);
     }
   }
   return { ok: !errors.length, pending, existing, error: errors.join("; ") || undefined };
@@ -1660,24 +1956,24 @@ const matchKey = (s) => String(s ?? "").trim().toLowerCase();
 //   resume: { prompt, masterResume, masterResumeMode, style } }.
 async function listProfiles() {
   try {
-    const res = await fetch(USERS_ENDPOINT, { signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(usersEndpoint(), { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     if (!res.ok) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const data = await res.json();
     const profiles = (data?.users || []).filter((u) => String(u?.name || "").trim());
     await migrateLegacyStyles(profiles);
     return { ok: true, profiles };
   } catch (err) {
-    return { ok: false, error: describeFetchError(err, USERS_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, usersEndpoint()) };
   }
 }
 
 // Saves a profile's own prompt, master resume or resume style to its tab.
 async function updateProfile(id, patch) {
-  const url = `${USERS_ENDPOINT}/${encodeURIComponent(id)}`;
+  const url = `${usersEndpoint()}/${encodeURIComponent(id)}`;
   try {
     const res = await fetch(url, {
       method: "PATCH",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
       body: JSON.stringify(patch),
       signal: AbortSignal.timeout(SAVE_TIMEOUT_MS)
     });
@@ -1687,15 +1983,6 @@ async function updateProfile(id, patch) {
   } catch (err) {
     return { ok: false, error: describeFetchError(err, url) };
   }
-}
-
-// Matched the way the dashboard matches tabs to each other: ignoring case and
-// surrounding spaces.
-function matchingProfiles(profiles, settings) {
-  const country = matchKey(settings.country);
-  const role = matchKey(settings.role);
-  if (!country || !role) return [];
-  return profiles.filter((p) => matchKey(p.sheet?.country) === country && matchKey(p.sheet?.role) === role);
 }
 
 // The bid profile linked to the browser profile being worked in, if any. The
@@ -1719,34 +2006,12 @@ async function selectedProfiles() {
   if (!list.ok) return { ok: false, error: `could not load the profiles — ${list.error}` };
   const linked = await linkedProfile(list.profiles);
   if (linked) return linked.profile ? { ok: true, settings, profiles: [linked.profile] } : { ok: false, error: LINK_GONE };
-  const profiles = matchingProfiles(list.profiles, settings);
-  if (!profiles.length) {
-    return {
-      ok: false,
-      error:
-        !settings.country || !settings.role
-          ? "no country and role picked — choose them in User Settings"
-          : `no profile on the dashboard has Country "${settings.country}" and Role "${settings.role}"`
-    };
-  }
-  return { ok: true, settings, profiles };
-}
-
-// What one profile's resume is written with: the key and model from ChatGPT
-// setting, everything else the profile's own. A blank prompt or style is the
-// built-in default, the way a fresh profile starts.
-function writerFor(settings, profile) {
-  const own = profile.resume || {};
-  return {
-    name: profile.name,
-    profileId: profile.id,
-    apiKey: settings.apiKey,
-    model: settings.model,
-    prompt: String(own.prompt || "").trim() ? own.prompt : DEFAULT_PROMPT,
-    masterResume: own.masterResume || "",
-    masterResumeMode: own.masterResumeMode === "none" ? "none" : "use",
-    resumeStyle: own.style || DEFAULT_RESUME_STYLE
-  };
+  // Not linked at all — this used to fall back to whatever Country/Role was
+  // set in the (profile-agnostic) User Settings tab and run with whatever
+  // dashboard profile(s) happened to match, which meant a browser profile
+  // explicitly left "— Not linked —" in Browser Profile would still build
+  // and send bids, just against the wrong profile(s). Fail clearly instead.
+  return { ok: false, error: "no bid profile linked to this browser profile — link one under Browser Profile" };
 }
 
 // The prompt, master resume and resume style used to be one set for the
@@ -1807,17 +2072,26 @@ const templateCache = new Map();
 
 // An unknown style — a value stored by an older build, or one whose file was
 // removed — falls back to the default rather than failing the job. Losing the
-// chosen layout is a much smaller loss than losing the resume.
+// chosen layout is a much smaller loss than losing the resume. That fallback
+// used to be silent, which is exactly how a profile pointed at a style name
+// that was never actually saved (added but not "Add new"-d, or picked but the
+// profile never Saved) could preview correctly — a preview given its HTML
+// directly skips this lookup entirely — while every real build quietly came
+// out in the default style instead, with nothing in the job's own warnings
+// to say so. `onFallback`, when given, is told so the caller can surface it.
 //
 // An added style — one of `profileId`'s own — is read from storage every time
 // rather than cached, so replacing it takes effect on the very next job.
-async function loadTemplate(style, profileId) {
-  if (!Object.hasOwn(RESUME_STYLES, style)) {
+async function loadTemplate(style, profileId, onFallback = () => {}) {
+  if (style && !Object.hasOwn(RESUME_STYLES, style)) {
     const custom = (await getProfileStyles(profileId))[style];
     if (custom?.html) return custom.html;
   }
 
   const key = Object.hasOwn(RESUME_STYLES, style) ? style : DEFAULT_RESUME_STYLE;
+  if (style && key !== style) {
+    onFallback(`resume style "${style}" was not found — built with the default style (${DEFAULT_RESUME_STYLE}) instead`);
+  }
   if (templateCache.has(key)) return templateCache.get(key);
 
   const file = RESUME_STYLES[key];
@@ -2065,7 +2339,7 @@ function buildResumeHtml(template, data) {
   else warnings.push("no CONTACT in the answer — header kept from the template");
 
   const count = data.EXPERIENCE.length;
-  if (count < 3 || count > 7) warnings.push(`${count} role(s) in EXPERIENCE — expected 3 to 7`);
+  if (count < 3 || count > 12) warnings.push(`${count} role(s) in EXPERIENCE — expected 3 to 12`);
   data.EXPERIENCE.forEach((e, i) => {
     if (!e.company || !e.role || !e.location || !e.dates) {
       warnings.push(`role ${i + 1} is missing its company, title, location or dates`);
@@ -2638,7 +2912,9 @@ async function latestGenerated(profileId) {
 // document and what the builder had to say about the template: the holes Add
 // new would refuse it for, and the parts it had to leave as they were.
 async function previewStyle({ profileId, html, style }) {
-  const template = typeof html === "string" ? html : await loadTemplate(style, profileId);
+  const styleWarnings = [];
+  const template =
+    typeof html === "string" ? html : await loadTemplate(style, profileId, (msg) => styleWarnings.push(msg));
   const latest = await latestGenerated(profileId);
   const built = buildResumeHtml(template, latest?.data ?? parseModelAnswer(PREVIEW_SAMPLE_ANSWER));
   return {
@@ -2647,9 +2923,400 @@ async function previewStyle({ profileId, html, style }) {
     from: latest?.from ?? null,
     missing: missingHoles(template),
     // Only the warnings about the template: ones about the data — a role
-    // count, a role without bullets — say nothing about the layout.
-    warnings: built.warnings.filter((w) => /template/.test(w))
+    // count, a role without bullets — say nothing about the layout. The style
+    // ones go first — a wrong style is worth noticing before anything else.
+    warnings: [...styleWarnings, ...built.warnings.filter((w) => /template/.test(w))]
   };
+}
+
+// ---------------------------------------------------------------------------
+// ChatGPT, driven as a tab
+//
+// Auto's way of asking a question: instead of OpenAI's API, a chatgpt.com tab
+// — the one already open, or one opened for this — picks the model asked
+// for, types the prompt into the composer, sends it, waits for the answer to
+// finish streaming, and reads it back. No key, but that tab has to be open
+// (or openable) and signed in; nothing here signs it in.
+//
+// The typing, sending and waiting all happen inside the page itself
+// (CHATGPT_AUTOMATION_FN, run there by chrome.scripting.executeScript) rather
+// than as a back-and-forth with the service worker, since the service worker
+// can be killed for being idle while the page keeps running regardless.
+// ---------------------------------------------------------------------------
+
+const CHATGPT_URL = "https://chatgpt.com/";
+const CHATGPT_TAB_PATTERNS = ["https://chatgpt.com/*", "https://chat.openai.com/*"];
+
+function waitForTabLoad(tabId, timeoutMs = 20000) {
+  return new Promise((resolve) => {
+    let done = false;
+    const finish = () => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      chrome.tabs.onUpdated.removeListener(listener);
+      resolve();
+    };
+    const timer = setTimeout(finish, timeoutMs);
+    const listener = (id, changes) => {
+      if (id === tabId && changes.status === "complete") finish();
+    };
+    chrome.tabs.onUpdated.addListener(listener);
+  });
+}
+
+// The tab asked of: one already on chatgpt.com (its active tab if more than
+// one is open — the one the person is actually looking at), or a new one.
+async function findOrOpenChatGptTab() {
+  const tabs = await chrome.tabs.query({ url: CHATGPT_TAB_PATTERNS });
+  if (tabs.length) return tabs.find((t) => t.active) || tabs[0];
+  const tab = await chrome.tabs.create({ url: CHATGPT_URL, active: false });
+  await waitForTabLoad(tab.id);
+  return tab;
+}
+
+// Resumes are asked for 10 in a row on the same ChatGPT chat, then handed to
+// a fresh one for the next 10 — rather than either one chat growing without
+// bound, or a brand new one every single time. The count survives a restart
+// (kept in storage, under the key below); the chat itself does not have to —
+// a tab closed, navigated away, or never opened just starts the count over.
+const CHATGPT_BATCH_SIZE = 10;
+const CHATGPT_BATCH_KEY = "chatgptAutoBatch";
+
+async function nextChatGptBatchTab() {
+  const { [CHATGPT_BATCH_KEY]: batch = null } = await chrome.storage.local.get(CHATGPT_BATCH_KEY);
+  let tab = null;
+  if (batch?.tabId && batch.count < CHATGPT_BATCH_SIZE) {
+    try {
+      const candidate = await chrome.tabs.get(batch.tabId);
+      if (/^https:\/\/(chat\.openai\.com|chatgpt\.com)\//.test(candidate.url || "")) tab = candidate;
+    } catch {
+      // that tab is gone — a fresh one starts the count over, below
+    }
+  }
+
+  const fresh = !tab;
+  const count = fresh ? 0 : batch.count;
+  if (fresh) {
+    tab = await findOrOpenChatGptTab();
+    await chrome.tabs.update(tab.id, { url: CHATGPT_URL });
+    await waitForTabLoad(tab.id);
+  }
+
+  await chrome.storage.local.set({ [CHATGPT_BATCH_KEY]: { tabId: tab.id, count: count + 1 } });
+  return { tab, fresh };
+}
+
+// Both run inside the ChatGPT tab itself — no closure over anything outside
+// either function, since chrome.scripting.executeScript serializes each one
+// to run there on its own. Split in two, rather than one function that waits
+// out the whole generation itself, because the MCP connection this app talks
+// to Chrome through has its own hard ceiling on how long any single call can
+// run (Puppeteer's protocolTimeout, 3 minutes, which chrome-devtools-mcp
+// does not expose a way to raise) — so no call this app makes can be allowed
+// to take that long itself. CHATGPT_SEND_FN does the one-off setup and
+// sends; CHATGPT_POLL_FN takes one quick look and reports what it sees, left
+// to askChatGptTab to call again every couple of seconds for as long as
+// generation is genuinely still underway — each call on its own finishes in
+// well under a second, so the 3-minute ceiling is never in reach regardless
+// of how long the generation as a whole takes.
+//
+// Selectors are ChatGPT's current markup (data-testid / role attributes);
+// where that markup may have moved on, picking the model is best-effort and
+// skipped rather than failing the whole run.
+
+async function CHATGPT_SEND_FN({ prompt, sessionMode, modelLabel }) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const qs = (sel) => document.querySelector(sel);
+  const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+  const firstMatch = (...finders) => {
+    for (const find of finders) {
+      try {
+        const el = find();
+        if (el) return el;
+      } catch {
+        // that way of recognizing it does not apply here — try the next
+      }
+    }
+    return null;
+  };
+
+  async function waitFor(check, message, perTimeoutMs) {
+    const until = Date.now() + perTimeoutMs;
+    while (Date.now() < until) {
+      const value = check();
+      if (value) return value;
+      await sleep(250);
+    }
+    throw new Error(message);
+  }
+
+  const findModelButton = () =>
+    firstMatch(
+      () => qs('button[aria-label="Select ChatGPT model"]'),
+      () => qs('[data-testid="model-switcher-dropdown-button"]'),
+      () => qsa("button").find((b) => /\bgpt-?5|\bgpt-?4|\bo3\b|\bo4\b/i.test(b.textContent || ""))
+    );
+
+  const findComposer = () =>
+    firstMatch(
+      () => qs("#prompt-textarea"),
+      () => qs('[role="textbox"][aria-label="Ask ChatGPT"]'),
+      () => qs('form [contenteditable="true"]'),
+      () => qs('[contenteditable="true"]'),
+      () => qs('textarea[placeholder*="Message" i], textarea[placeholder*="Ask" i]')
+    );
+
+  const findSendButton = () =>
+    firstMatch(
+      () => qs('[data-testid="send-button"]'),
+      () => qs('button[aria-label="Send"], button[aria-label="Send message"], button[aria-label="Send prompt"]'),
+      () => qs('button[aria-label*="send" i]'),
+      () => qs('form button[type="submit"]')
+    );
+
+  const findAssistantTurns = () =>
+    firstMatch(
+      () => (qsa('[data-markdown-text-style="assistant-message"]').length ? qsa('[data-markdown-text-style="assistant-message"]') : null),
+      () => (qsa('[data-message-author-role="assistant"]').length ? qsa('[data-message-author-role="assistant"]') : null)
+    ) || [];
+
+  try {
+    // sessionMode is only ever passed when this is meant to land on a fresh
+    // chat (see askChatGptTab/nextChatGptBatchTab) — the first resume ever,
+    // or the first of each new batch of 10. Navigating the tab to CHATGPT_URL
+    // got it close, but a tab already sitting on that exact URL (nothing typed
+    // into it yet) does not reload for a same-URL navigation, so the SPA can
+    // still be showing whatever conversation was open before. Clicking New
+    // chat here is what actually guarantees a brand-new session regardless of
+    // what the tab already had on screen.
+    if (sessionMode) {
+      try {
+        const newChatButton = await waitFor(
+          () =>
+            firstMatch(
+              () => qs('[data-testid="create-new-chat-button"]'),
+              () => qs('a[aria-label="New chat"]'),
+              () => qs('button[aria-label="New chat"]'),
+              () => qsa("a, button").find((b) => b.textContent.trim() === "New chat")
+            ),
+          "New chat control not found",
+          6000
+        );
+        newChatButton.click();
+        await sleep(500);
+      } catch {
+        // no New chat control found — carry on with whatever chat is already open
+      }
+
+      try {
+        const wanted = sessionMode === "work" ? "Work" : "Chat";
+        const toggle = await waitFor(
+          () => qsa("button").find((b) => b.textContent.trim() === wanted),
+          "session toggle not found",
+          6000
+        );
+        if (toggle.getAttribute("aria-pressed") !== "true") toggle.click();
+        await sleep(300);
+      } catch {
+        // no Chat/Work toggle on this screen — carry on with whatever session it already is
+      }
+    }
+
+    if (modelLabel) {
+      try {
+        const button = await waitFor(findModelButton, "model picker not found", 8000);
+        button.click();
+        const items = await waitFor(() => {
+          const list = qsa('[role="menuitem"], [role="menuitemradio"], [role="option"]');
+          return list.length ? list : null;
+        }, "model menu did not open", 4000);
+        const target = items.find((el) => el.textContent.trim().toLowerCase().includes(modelLabel.trim().toLowerCase()));
+        if (target) target.click();
+        else button.click(); // nothing matched the name given — close the menu, keep the current model
+        await sleep(300);
+      } catch {
+        // the picker was not where expected — carry on with whatever model is already set
+      }
+    }
+
+    const box = await waitFor(findComposer, "ChatGPT's prompt box was not found on this tab", 10000);
+    box.focus();
+    document.execCommand("selectAll", false, null);
+    document.execCommand("delete", false, null);
+    const inserted = document.execCommand("insertText", false, prompt);
+    if (!inserted) {
+      box.textContent = prompt;
+      box.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+    }
+    await sleep(200);
+
+    const sendButton = await waitFor(() => {
+      const b = findSendButton();
+      return b && !b.disabled ? b : null;
+    }, "the send button never became ready", 8000);
+    const turnsBefore = findAssistantTurns().length;
+    sendButton.click();
+
+    // Left on the page for CHATGPT_POLL_FN's later, separate calls to read —
+    // a plain property survives between them as long as the tab itself does.
+    window.__bidbotChatgpt = { turnsBefore, lastText: "", stableTicks: 0 };
+    return { ok: true };
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
+}
+
+// One quick look at how the answer CHATGPT_SEND_FN started is doing —
+// no internal wait of its own, so this always returns almost immediately
+// regardless of how long generation itself is taking; askChatGptTab calls it
+// again every couple of seconds for as long as that takes.
+function CHATGPT_POLL_FN() {
+  const qs = (sel) => document.querySelector(sel);
+  const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+  const firstMatch = (...finders) => {
+    for (const find of finders) {
+      try {
+        const el = find();
+        if (el) return el;
+      } catch {
+        // that way of recognizing it does not apply here — try the next
+      }
+    }
+    return null;
+  };
+
+  const findAssistantTurns = () =>
+    firstMatch(
+      () => (qsa('[data-markdown-text-style="assistant-message"]').length ? qsa('[data-markdown-text-style="assistant-message"]') : null),
+      () => (qsa('[data-message-author-role="assistant"]').length ? qsa('[data-message-author-role="assistant"]') : null)
+    ) || [];
+
+  // Whether the last turn is done streaming: its own wrapper says so
+  // directly and immediately where it carries that state; a visible
+  // stop/stop-generating button is the fallback where it does not (that
+  // button can briefly linger through a reveal animation after the text
+  // itself is already final, so it is tried second, not first).
+  const lastTurnState = (lastTurn) => lastTurn?.closest("[data-talvt-turn-state]")?.getAttribute("data-talvt-turn-state") || null;
+  const lastTurnIsStreaming = (lastTurn) => {
+    const state = lastTurnState(lastTurn);
+    return state ? state !== "complete" : !!firstMatch(() => qs('[data-testid="stop-button"]'), () => qs('button[aria-label*="stop" i]'));
+  };
+
+  // ChatGPT saying generation itself failed — as opposed to this script
+  // simply running out of patience, which is not the same thing and must
+  // not be reported as one. An alert region is the clean signal, checked
+  // page-wide; the phrases below are ChatGPT's own wording for the ways a
+  // turn can fail without one, but are only looked for inside the turn being
+  // answered — never page-wide, and never inside what we sent it — since a
+  // job description or a resume can easily use ordinary words like "network
+  // error" or "rate limit" without that being ChatGPT failing at all.
+  const findExplicitError = (lastTurn) =>
+    firstMatch(
+      () => qs('[role="alert"]')?.textContent?.trim() || null,
+      () => {
+        const scope = lastTurn?.closest("[data-turn-key]");
+        if (!scope) return null;
+        const m = /(something went wrong[^\n]{0,120}|an error occurred[^\n]{0,120}|network error[^\n]{0,120}|too many requests[^\n]{0,120}|rate limit exceeded[^\n]{0,120}|usage limit reached[^\n]{0,120})/i.exec(
+          scope.innerText || ""
+        );
+        return m ? m[0].trim() : null;
+      }
+    );
+
+  try {
+    const state = window.__bidbotChatgpt;
+    if (!state) return { error: "no generation was started in this tab" };
+
+    const turns = findAssistantTurns();
+    const lastTurn = turns.length > state.turnsBefore ? turns[turns.length - 1] : null;
+
+    const explicitError = findExplicitError(lastTurn);
+    if (explicitError) return { error: `ChatGPT reported: ${explicitError}` };
+
+    if (!lastTurn) return { done: false }; // no reply has started yet — still not a failure
+
+    const stillGenerating = lastTurnIsStreaming(lastTurn);
+    const text = (lastTurn.innerText || "").trim();
+    if (!stillGenerating && text && text === state.lastText) {
+      state.stableTicks += 1;
+      if (state.stableTicks >= 2) return { done: true, text };
+    } else {
+      state.stableTicks = 0;
+    }
+    state.lastText = text;
+    return { done: false };
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
+}
+
+// `batch: true` (resume generation) reuses the same chat for up to
+// CHATGPT_BATCH_SIZE asks before starting a fresh one (nextChatGptBatchTab);
+// `batch: false` (Test connection) always starts its own fresh one and
+// never touches that count, since a one-off check is not one of the 10.
+async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false, signal } = {}) {
+  let tab;
+  let freshSession;
+  try {
+    if (batch) {
+      ({ tab, fresh: freshSession } = await nextChatGptBatchTab());
+    } else {
+      tab = await findOrOpenChatGptTab();
+      freshSession = !!sessionMode;
+      // The Chat/Work toggle only shows on ChatGPT's own new-chat screen, not
+      // once a conversation has started — so picking a session means landing
+      // on a fresh one first, in the tab found or opened above.
+      if (sessionMode) {
+        await chrome.tabs.update(tab.id, { url: CHATGPT_URL });
+        await waitForTabLoad(tab.id);
+      }
+    }
+  } catch (err) {
+    return { ok: false, error: `could not open ChatGPT (${err?.message || err})` };
+  }
+
+  let sendResults;
+  try {
+    sendResults = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: CHATGPT_SEND_FN,
+      // The Chat/Work toggle is only tried on a fresh chat — on a chat this
+      // batch is continuing, it is not there to find, so asking for it would
+      // only cost a few seconds finding out. The model is still picked every
+      // time: ChatGPT's own model picker stays reachable mid-conversation.
+      args: [{ prompt, sessionMode: freshSession ? sessionMode : "", modelLabel }]
+    });
+  } catch (err) {
+    return { ok: false, error: `could not run in the ChatGPT tab (${err?.message || err}) — is it open and loaded?` };
+  }
+  const sent = sendResults?.[0]?.result;
+  if (!sent) return { ok: false, error: "the ChatGPT tab gave no answer" };
+  if (sent.error) return { ok: false, error: sent.error };
+
+  // Checked every couple of seconds rather than awaited inside one call: see
+  // the comment above CHATGPT_SEND_FN/CHATGPT_POLL_FN for why no single call
+  // to the tab can be allowed to run as long as generation itself may.
+  // Generation can legitimately take minutes — that is not a failure, so
+  // nothing here times it out just for running long; timeoutMs is a sanity
+  // cap only (in case the tab itself has hung), not the normal way this ends.
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (signal?.aborted) return { ok: false, stopped: true };
+    await sleep(2000);
+    if (signal?.aborted) return { ok: false, stopped: true };
+    let pollResults;
+    try {
+      pollResults = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: CHATGPT_POLL_FN });
+    } catch (err) {
+      return { ok: false, error: `could not check the ChatGPT tab (${err?.message || err})` };
+    }
+    const poll = pollResults?.[0]?.result;
+    if (!poll) return { ok: false, error: "the ChatGPT tab gave no answer" };
+    if (poll.error) return { ok: false, error: poll.error };
+    if (poll.done) return poll.text ? { ok: true, text: poll.text } : { ok: false, error: "ChatGPT returned an empty answer" };
+  }
+  return { ok: false, error: `ChatGPT did not finish answering within the ${Math.round(timeoutMs / 1000)}s safety limit` };
 }
 
 // ---------------------------------------------------------------------------
@@ -2660,18 +3327,64 @@ async function previewStyle({ profileId, html, style }) {
 // no CORS to satisfy.
 // ---------------------------------------------------------------------------
 
-const OPENAI_ENDPOINT = "https://api.openai.com/v1/chat/completions";
-// Generation is much slower than a localhost round trip, so it gets its own
-// budget rather than the 10s the collector calls use.
-const GENERATE_TIMEOUT_MS = 120000;
+// generateResume's actual ChatGPT call now happens on the server (see
+// ai.js) — the only thing still done here with api.openai.com directly is
+// Test Connection, below, checking a key the user is actively typing.
+const OPENAI_CHAT_ENDPOINT = "https://api.openai.com/v1/chat/completions";
+
+// completeChat (the extension's own direct-OpenAI/writer.apiKey call) was
+// removed here: generateResume now gets the finished text from the server's
+// GENERATE_CONTENT appRequest instead, so the API key never has to reach
+// this extension at all (see ai.js on the backend). Test Connection, below,
+// is a separate, still-local feature -- the extension's own ChatGPT Settings
+// panel checking a key the user is about to type, before anything is saved
+// anywhere -- and keeps using the key the user is actively testing.
+
+// Test Connection's own fixed round trip.
+const TEST_MESSAGE = "Hello, GPT. can you receive this message? if you received data, reply OK or not reply NOT";
+// Not a fixed "give up after N seconds" — a reasoning model can genuinely
+// take minutes to answer even this one short test message, so this waits for
+// the real answer instead of cutting it off early; it only exists so a
+// connection that's genuinely gone eventually gives up.
+const CHAT_TEST_TIMEOUT_MS = 10 * 60 * 1000;
+
+async function testConnection(apiKey, model) {
+  apiKey = String(apiKey || "").trim();
+  model = String(model || "").trim();
+  if (!apiKey) return { ok: false, error: "no API key given" };
+  if (!model) return { ok: false, error: "no model given" };
+  try {
+    const res = await fetch(OPENAI_CHAT_ENDPOINT, {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${apiKey}` },
+      body: JSON.stringify({ model, messages: [{ role: "user", content: TEST_MESSAGE }] }),
+      signal: AbortSignal.timeout(CHAT_TEST_TIMEOUT_MS)
+    });
+    let data = null;
+    try {
+      data = await res.json();
+    } catch {
+      data = null;
+    }
+    if (!res.ok) return { ok: false, error: `HTTP ${res.status} — ${data?.error?.message || res.statusText}` };
+    const reply = data?.choices?.[0]?.message?.content?.trim();
+    if (!reply) return { ok: false, error: "the model returned an empty answer" };
+    return { ok: true, reply, model: data?.model || model };
+  } catch (err) {
+    return {
+      ok: false,
+      error:
+        err?.name === "TimeoutError" || err?.name === "AbortError"
+          ? `no response in ${CHAT_TEST_TIMEOUT_MS / 1000}s`
+          : `${err?.message || err}`
+    };
+  }
+}
 
 // `onStage` hears "waiting" as the request goes out and "building" once the
 // answer is back and being laid into the template — the two halves of the
 // wait the panel shows against the job.
-async function generateResume(writer, detail, signal, onStage = () => {}) {
-  if (!writer.apiKey) {
-    return { ok: false, skipped: true, error: "no API key set — add it under ChatGPT Settings (the GPT button)" };
-  }
+async function generateResume(profile, detail, signal, onStage = () => {}) {
   // The model is given the readable text, not the markup: the HTML is chrome
   // it would have to pay tokens to ignore. The markup still goes to job_des.
   const description = detail.descriptionText;
@@ -2679,196 +3392,48 @@ async function generateResume(writer, detail, signal, onStage = () => {}) {
     return { ok: false, skipped: true, error: "no description was read from the page" };
   }
 
+  // Which prompt, master resume, API key and method apply — and the actual
+  // ChatGPT call itself — are the server's job now: the key never reaches
+  // this extension (see ai.js on the backend). Only the resume *style*
+  // template stays local, since it's this profile's own saved markup, not
+  // server-owned data.
+  onStage("waiting");
+  const genReply = await sendServerRequest({ type: "GENERATE_CONTENT", profileName: profile.name, descriptionText: description }, { signal });
+  if (genReply.stopped) return { stopped: true };
+  if (!genReply.ok) return genReply;
+  const text = genReply.text;
+
+  onStage("building");
   let template;
+  const styleWarnings = [];
   try {
-    template = await loadTemplate(writer.resumeStyle, writer.profileId);
+    template = await loadTemplate(profile.resumeStyle, profile.id, (msg) => styleWarnings.push(msg));
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
 
-  const timeout = AbortSignal.timeout(GENERATE_TIMEOUT_MS);
-  const abort = signal ? AbortSignal.any([timeout, signal]) : timeout;
-
-  // The prompt goes out exactly as it was typed — nothing is appended to it.
-  // The user message carries the two inputs, each under its own heading so the
-  // model cannot mistake the candidate's resume for part of the job posting.
-  // With the profile's master resume switched off, or none set, the job
-  // description goes out on its own.
-  const useMaster = writer.masterResumeMode !== "none";
-  const masterResume = useMaster ? (writer.masterResume || "").trim() : "";
-  const userContent = masterResume
-    ? `=== JOB DESCRIPTION ===\n${description}\n\n=== MASTER RESUME ===\n${masterResume}`
-    : description;
-  if (!useMaster) {
-    console.log(`[jobright] ${writer.name}: master resume switched off — sending the job description only`);
-  } else if (!masterResume) {
-    console.warn(`[jobright] ${writer.name}: no master resume set in User Settings — sending the job description only`);
-  }
-
-  const messages = [
-    { role: "system", content: writer.prompt },
-    { role: "user", content: userContent }
-  ];
-
-  // Every outgoing request, logged in full, every time.
-  //
-  // This lands in the *service worker's* console, not the page's and not the
-  // panel's: chrome://extensions → Jobright Live Feed → "Inspect views:
-  // service worker".
-  //
-  // The API key is deliberately absent. It travels as an Authorization header
-  // rather than in the body, and a console log is the easiest thing in the
-  // world to screenshot into a bug report.
-  // The model goes in the header line as text, not only inside the object —
-  // it should be readable without expanding anything, and it survives a copy
-  // out of the console.
-  console.log(`[jobright] → OpenAI request · ${writer.model} · ${writer.name}`, { model: writer.model, profile: writer.name, messages });
-  console.log("[jobright]   system message:\n" + messages[0].content);
-  console.log("[jobright]   user message:\n" + messages[1].content);
-
-  onStage("waiting");
+  let parsed;
   try {
-    const res = await fetch(OPENAI_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${writer.apiKey}`
-      },
-      body: JSON.stringify({
-        model: writer.model,
-        // No response_format here: JSON mode would force a bare JSON object,
-        // and the answer wanted is JavaScript source carrying two declarations.
-        messages
-      }),
-      signal: abort
-    });
-
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null;
-    }
-
-    if (!res.ok) {
-      // OpenAI puts the useful part in error.message; the status alone is
-      // rarely enough to tell a bad key from a bad model name.
-      const detailMsg = data?.error?.message || res.statusText;
-      return { ok: false, error: `HTTP ${res.status} — ${detailMsg}` };
-    }
-
-    const text = data?.choices?.[0]?.message?.content?.trim();
-
-    // The reply, verbatim. Not asked for, but the request on its own only
-    // tells you half of why a job failed to parse — remove this line if the
-    // console gets too noisy.
-    console.log("[jobright] ← OpenAI answer:\n" + (text || "(empty)"));
-
-    if (!text) return { ok: false, error: "the model returned an empty answer" };
-
-    onStage("building");
-    let parsed;
-    try {
-      parsed = parseModelAnswer(text);
-    } catch (err) {
-      // Keep the raw answer on the result so a malformed reply can be read in
-      // the panel instead of only being described.
-      return { ok: false, error: err.message, raw: text };
-    }
-
-    const { html, warnings } = buildResumeHtml(template, parsed);
-    if (!parsed.coverletter) warnings.push("no cover letter in the answer (cover_letter)");
-
-    return {
-      ok: true,
-      html,
-      coverletter: parsed.coverletter,
-      data: parsed,
-      raw: text,
-      warnings,
-      model: data?.model || writer.model
-    };
+    parsed = parseModelAnswer(text);
   } catch (err) {
-    if (signal?.aborted) return { ok: false, stopped: true, error: STOPPED };
-    return {
-      ok: false,
-      error:
-        err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? `no answer in ${GENERATE_TIMEOUT_MS / 1000}s`
-          : isNetworkError(err)
-            ? `could not reach OpenAI (${err.message}) — check the internet connection, VPN, proxy or firewall`
-            : `${err?.message || err}`
-    };
+    // Keep the raw answer on the result so a malformed reply can be read in
+    // the panel instead of only being described.
+    return { ok: false, error: err.message, raw: text };
   }
-}
 
-// fetch() rejects with a bare TypeError when no response arrives at all —
-// "Failed to fetch" in Chrome — which on its own does not say which request.
-const isNetworkError = (err) =>
-  err?.name === "TypeError" && /failed to fetch|networkerror|load failed/i.test(err.message);
+  const { html, warnings } = buildResumeHtml(template, parsed);
+  warnings.unshift(...styleWarnings);
+  if (!parsed.coverletter) warnings.push("no cover letter in the answer (cover_letter)");
 
-// ---------------------------------------------------------------------------
-// Test connection
-//
-// A fixed, minimal round trip to OpenAI — one user message, no prompt and no
-// master resume involved — so a key and model can be checked from the panel
-// directly, before Save and before a real job is ever spent on finding out
-// the key is wrong. Takes apiKey/model as given rather than reading the saved
-// profile, because the point is to test what is currently typed.
-// ---------------------------------------------------------------------------
-
-const TEST_MESSAGE =
-  "Hello, GPT. can you receive this message? if you received data, reply OK or not reply NOT";
-const TEST_TIMEOUT_MS = 20000;
-
-async function testConnection(apiKey, model) {
-  apiKey = String(apiKey || "").trim();
-  model = String(model || "").trim();
-  if (!apiKey) return { ok: false, error: "no API key given" };
-  if (!model) return { ok: false, error: "no model given" };
-
-  console.log(`[jobright] → OpenAI test · ${model}`, { model, message: TEST_MESSAGE });
-
-  try {
-    const res = await fetch(OPENAI_ENDPOINT, {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        Authorization: `Bearer ${apiKey}`
-      },
-      body: JSON.stringify({
-        model,
-        messages: [{ role: "user", content: TEST_MESSAGE }]
-      }),
-      signal: AbortSignal.timeout(TEST_TIMEOUT_MS)
-    });
-
-    let data = null;
-    try {
-      data = await res.json();
-    } catch {
-      data = null; // not JSON; the status still tells us what happened
-    }
-
-    if (!res.ok) {
-      const detailMsg = data?.error?.message || res.statusText;
-      return { ok: false, error: `HTTP ${res.status} — ${detailMsg}` };
-    }
-
-    const reply = data?.choices?.[0]?.message?.content?.trim();
-    console.log("[jobright] ← OpenAI test reply:\n" + (reply || "(empty)"));
-    if (!reply) return { ok: false, error: "the model returned an empty answer" };
-
-    return { ok: true, reply, model: data?.model || model };
-  } catch (err) {
-    return {
-      ok: false,
-      error:
-        err?.name === "TimeoutError" || err?.name === "AbortError"
-          ? `no response in ${TEST_TIMEOUT_MS / 1000}s`
-          : `${err?.message || err}`
-    };
-  }
+  return {
+    ok: true,
+    html,
+    coverletter: parsed.coverletter,
+    data: parsed,
+    raw: text,
+    warnings,
+    model: genReply.model
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -2884,6 +3449,8 @@ async function testConnection(apiKey, model) {
 // ---------------------------------------------------------------------------
 
 const OPENAI_MODELS_ENDPOINT = "https://api.openai.com/v1/models";
+// How long to wait for api.openai.com before giving up.
+const TEST_TIMEOUT_MS = 20000;
 
 // Text models, by family: gpt-…, chatgpt-…, and the o-series (o3, o4-mini).
 const WRITES_TEXT = /^(gpt-|chatgpt-|o\d)/i;
@@ -2959,20 +3526,25 @@ async function saveJob(job, detail, resume, signal, user) {
     // card's own link does not reliably resolve as the job's own page on a
     // fresh visit. There, the job's real link is only known once it has
     // actually been read: the address the browser is left on once the card
-    // is clicked and its description comes up (detail.url) — see readInPane
-    // in content-ziprecruiter.js, and the matching line in sidepanel.js's
-    // addDetail.
-    job_url: job.source === "ziprecruiter" ? detail?.url || job.href : job.href,
+    // is clicked and its description comes up (detail.url), or, on
+    // LinkedIn, the real employer-site address decoded out of the "Apply on
+    // company website" link (detail.applyUrl) — see readInPane in
+    // content-ziprecruiter.js and content-linkedin.js, catchUrlOf above, and
+    // the matching line in sidepanel.js's addDetail.
+    job_url: catchUrlOf(job, detail),
     job_des: detail.descriptionHtml,
     resume: resume?.html ?? null,
     coverletter: wrapCoverLetter(resume?.coverletter),
     company: job.company,
     job_title: job.title,
+    // How well the model scored this resume against the job description —
+    // shown on the dashboard now too, not only on the feed card.
+    ats_score: resume?.data?.atsScore || null,
     user
   };
 
   try {
-    const { res, data } = await postJson(SAVE_ENDPOINT, payload, signal);
+    const { res, data } = await postJson(saveEndpoint(), payload, signal);
     if (res.ok) return { ok: true, status: res.status };
     // The collector's own error body, when it sends one — a bare status code
     // on a 500 says nothing about which part of the payload it choked on.
@@ -2981,7 +3553,7 @@ async function saveJob(job, detail, resume, signal, user) {
     return { ok: false, status: res.status, error };
   } catch (err) {
     if (signal?.aborted) return { ok: false, stopped: true, error: STOPPED };
-    return { ok: false, error: describeFetchError(err, SAVE_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, saveEndpoint()) };
   }
 }
 
@@ -2997,79 +3569,429 @@ async function saveJob(job, detail, resume, signal, user) {
 // reach it: this pass carries no signal, only generateResume's own timeout.
 // ---------------------------------------------------------------------------
 
-// The pasted text, as the markup /save-data stores in job_des. A scraped job
-// arrives as the page's own HTML; typed text has none, so its blank lines are
-// turned into paragraphs and its single newlines into breaks, escaped first so
-// a posting that mentions a tag cannot inject one.
-const manualDescriptionHtml = (text) =>
-  text
+// ---------------------------------------------------------------------------
+// Catch Job — reading the job the user is looking at, for a profile reached
+// through the connector extension. The same idea as
+// desktop-app/src/mcp-browser.js's catchJob() (a CDP connection's own
+// version, used for a profile connected the older way), kept in step by
+// hand: an extension and the Node app can't share a file across that
+// boundary, so the reading functions themselves are duplicated there,
+// verbatim, for whichever of these also has a CDP-mode reader.
+//
+// LinkedIn is read directly. Everything else here exists because of
+// workremotely.eu: it is an aggregator whose own listing pages carry no job
+// description at all — only "Apply", which lands on the employer's real
+// application page, hosted on whichever ATS that employer happens to use.
+// Sampling its own "Apply" links turned up six: Greenhouse, Ashby, Recruitee,
+// Teamtailor, Breezy, and Remote's own apply.remote.com (for jobs at Remote
+// itself) — each with its own page shape, so each gets its own reader below,
+// matched by hostname. A reader is added here once, and every job board that
+// happens to route through that same ATS benefits, not just workremotely.eu.
+// ---------------------------------------------------------------------------
+
+// Each entry: `match(url)` says whether a tab is this site's kind of job
+// page; `read` runs inside that tab via chrome.scripting.executeScript, so —
+// like readLinkedInJob always has — it can use nothing from this file's own
+// scope: no closures, no imports, pure DOM/document/location only.
+const JOB_READERS = [
+  {
+    name: "LinkedIn",
+    match: (url) => {
+      try {
+        const { hostname, pathname } = new URL(url);
+        return /(^|\.)linkedin\.com$/.test(hostname) && pathname.startsWith("/jobs");
+      } catch {
+        return false;
+      }
+    },
+    // The description is all in the page even while "… more" shows only its
+    // start. Works on both a direct /jobs/view/ visit and the search-results
+    // page's own right-hand pane — the heading can be an h1, h2 or h3 on
+    // either, confirmed live against the real, signed-in search-results
+    // layout (content-linkedin.js's descriptionBox() uses the same h1,h2,h3
+    // search for exactly that reason; an h2-only search missed it there,
+    // which is what this reader did before — "the tab shows no job yet"
+    // even with a job plainly open and its description showing).
+    read: async function readLinkedInJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      const heading = [...document.querySelectorAll("h1, h2, h3")].find((h) => text(h) === "About the job");
+
+      let box = document.querySelector("#job-details");
+      for (let el = heading; el && !box; el = el.parentElement) {
+        box = el.querySelector('[data-testid="expandable-text-box"]');
+      }
+      let description = text(box);
+      for (let el = heading; el && !description; el = el.parentElement) {
+        if (text(el).length > text(heading).length) description = text(el).slice(text(heading).length).trim();
+      }
+
+      // document.title only reflects the job on a direct /jobs/view/ visit —
+      // "AI Data Engineer III | Rimini Street | LinkedIn" there (unread
+      // messages put "(3) " in front). On the search-results page's own
+      // two-pane layout (always a currentJobId= URL) it never changes from
+      // the search's own query text no matter which job is open in the pane,
+      // confirmed live (document.title stayed `"data engineer" | LinkedIn`
+      // after opening a real posting) — that silently produced an empty
+      // company and the search query itself as the title. The title there is
+      // instead a `/jobs/view/` link inside the pane (the same address this
+      // reader's own url falls back to for Easy Apply) — but that lookup has
+      // to stay scoped to the two-pane layout: tried against the whole
+      // document it also matches unrelated same-shaped links elsewhere on
+      // the page (a "similar jobs" card, an "I'm interested" button) —
+      // confirmed live on a direct /jobs/view/ visit, where it silently
+      // picked up one of those instead of the real title that document.title
+      // already has correctly there. The company's `a[href*="/company/"]`
+      // link doesn't have that problem (every layout has at most one, right
+      // by the title) so it's always preferred over document.title parsing.
+      // Clicking a card swaps the pane in asynchronously — reading right away
+      // (e.g. Catch Job pressed immediately after the click) can land before
+      // the new job's title link has rendered, confirmed live: an empty
+      // titleLink search right after a click, same page, same job already
+      // showing in the pane once waited for. A clean empty-string read at
+      // that instant would silently fall through to the document.title
+      // fallback below, which is itself still the *previous* job's text (or
+      // the search query, on this layout) at that same instant — giving a
+      // wrong title that isn't even the right fallback. Give the pane a
+      // moment to catch up before deciding there's really no title link.
+      const onSearchResultsPane = !!new URLSearchParams(location.search).get("currentJobId");
+      let titleLink = null;
+      if (onSearchResultsPane) {
+        const deadline = Date.now() + 4000;
+        do {
+          titleLink = [...document.querySelectorAll('a[href*="/jobs/view/"]')].find((a) => text(a));
+          if (titleLink) break;
+          await sleep(150);
+        } while (Date.now() < deadline);
+      }
+      const companyLink = document.querySelector('a[href*="/company/"]');
+      let company = text(companyLink);
+      let title = text(titleLink);
+      if (!title || !company) {
+        const parts = document.title.replace(/^\(\d+\)\s*/, "").split(" | ");
+        if (parts.at(-1) === "LinkedIn") parts.pop();
+        // Company already known from the DOM (the common case once the
+        // titleLink lookup above is scoped off): still drop it from the
+        // parts before falling back for the title, so "{title} | {company}"
+        // doesn't end up as the whole fallback title.
+        if (parts.length > 1 && parts.at(-1) === company) parts.pop();
+        if (!company) company = parts.length > 1 ? parts.pop() : "";
+        if (!title) title = parts.join(" | ").trim();
+      }
+
+      // The real catch: the employer's own address, decoded out of the
+      // "Apply on company website" link's href — see content-linkedin.js's
+      // own header comment for how this was found live. Null on an Easy
+      // Apply posting (nothing external to decode), where the LinkedIn
+      // page itself is the only address there is.
+      let applyUrl = null;
+      const applyLink = document.querySelector('a[href*="/safety/go/"], a[aria-label*="apply on company website" i]');
+      if (applyLink) {
+        try {
+          applyUrl = new URL(applyLink.getAttribute("href"), location.href).searchParams.get("url") || null;
+        } catch {
+          applyUrl = null;
+        }
+      }
+
+      const id = new URLSearchParams(location.search).get("currentJobId") || /\/jobs\/view\/(\d+)/.exec(location.pathname)?.[1];
+      const linkedinUrl = id ? `https://www.linkedin.com/jobs/view/${id}/` : "";
+      return {
+        visible: document.visibilityState === "visible",
+        company,
+        title,
+        url: applyUrl || linkedinUrl,
+        // The "… more" button sits inside the text box.
+        description: description.replace(/\s*…\s*more$/, "").replace(/\n{3,}/g, "\n\n")
+      };
+    }
+  },
+  {
+    name: "Greenhouse",
+    match: (url) => {
+      try {
+        return new URL(url).hostname === "job-boards.greenhouse.io";
+      } catch {
+        return false;
+      }
+    },
+    // Plain server-rendered HTML, the same across every company that uses
+    // it — both the title tag and the description div are stable, not
+    // hashed, so a direct selector is the right call here.
+    read: function readGreenhouseJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "Job Application for <Title> at <Company>".
+      const m = /^Job Application for (.+?) at (.+)$/.exec(document.title);
+      const title = m ? m[1] : text(document.querySelector("h1"));
+      const company = m ? m[2] : "";
+      const description = text(document.querySelector(".job__description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Ashby",
+    match: (url) => {
+      try {
+        return /(^|\.)ashbyhq\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // Ashby exposes stable, non-hashed class names for exactly this purpose
+    // (ashby-job-posting-description) — no fallback needed.
+    read: function readAshbyJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Title> @ <Company>".
+      const parts = document.title.split(" @ ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" @ ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+      const description = text(document.querySelector(".ashby-job-posting-description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Recruitee",
+    match: (url) => {
+      try {
+        return /(^|\.)recruitee\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // A React app with per-build hashed class names (sc-xxxxx-N) — not safe
+    // to hardcode. document.title and <h1> are stable; the description is
+    // found generically, as the largest block of real content in <main>.
+    read: function readRecruiteeJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Company> - <Title>".
+      const parts = document.title.split(" - ");
+      const company = parts.length > 1 ? parts[0] : "";
+      const title = parts.length > 1 ? parts.slice(1).join(" - ") : text(document.querySelector("h1"));
+
+      // The biggest element that is not just passing its own text through
+      // from a single child — which rules out <main> and other wrappers,
+      // and leaves the actual prose block the page is built around.
+      const root = document.querySelector("main") || document.body;
+      let best = null, bestLen = 0;
+      for (const el of root.querySelectorAll("div, section, article")) {
+        const len = text(el).length;
+        if (len <= bestLen || len < 200) continue;
+        const childLen = Math.max(0, ...[...el.children].map((c) => text(c).length));
+        if (childLen < len * 0.98) {
+          best = el;
+          bestLen = len;
+        }
+      }
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description: text(best) };
+    }
+  },
+  {
+    name: "Teamtailor",
+    match: (url) => {
+      try {
+        return /(^|\.)teamtailor\.com$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // Tailwind-style utility classes, not stable hooks to target directly —
+    // same generic "biggest block" approach as Recruitee. Title order is the
+    // opposite of Recruitee's, though: "<Title> - <Company>" here.
+    read: function readTeamtailorJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const parts = document.title.split(" - ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" - ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+
+      const root = document.querySelector("main") || document.body;
+      let best = null, bestLen = 0;
+      for (const el of root.querySelectorAll("div, section, article")) {
+        const len = text(el).length;
+        if (len <= bestLen || len < 200) continue;
+        const childLen = Math.max(0, ...[...el.children].map((c) => text(c).length));
+        if (childLen < len * 0.98) {
+          best = el;
+          bestLen = len;
+        }
+      }
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description: text(best) };
+    }
+  },
+  {
+    name: "Breezy",
+    match: (url) => {
+      try {
+        return /(^|\.)breezy\.hr$/.test(new URL(url).hostname);
+      } catch {
+        return false;
+      }
+    },
+    // A stable ".description" class, the same on every company's posting.
+    read: function readBreezyJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      // "<Title> at <Company>".
+      const parts = document.title.split(" at ");
+      const title = parts.length > 1 ? parts.slice(0, -1).join(" at ") : text(document.querySelector("h1"));
+      const company = parts.length > 1 ? parts.at(-1) : "";
+      const description = text(document.querySelector(".description"));
+      return { visible: document.visibilityState === "visible", company, title, url: location.href, description };
+    }
+  },
+  {
+    name: "Remote",
+    match: (url) => {
+      try {
+        return new URL(url).hostname === "apply.remote.com";
+      } catch {
+        return false;
+      }
+    },
+    // Remote is an Employer-of-Record platform: this page is its own
+    // multi-tenant ATS, and — unlike the others above — it names neither the
+    // client company nor its own name anywhere obvious on the page (no
+    // meta tag, no title suffix). TODO: a real client-company name for a job
+    // hosted here needs a source this page does not give; "Remote" (the
+    // platform) is used as a placeholder until one turns up.
+    read: function readRemoteJob() {
+      const text = (el) => (el?.innerText || "").trim();
+      const title = text(document.querySelector("h1"));
+      const heading = [...document.querySelectorAll("h2")].find((h) => text(h) === "Job Description");
+      let description = "";
+      for (let el = heading?.nextElementSibling; el; el = el.nextElementSibling) {
+        const t = text(el);
+        if (t) description += (description ? "\n\n" : "") + t;
+      }
+      return { visible: document.visibilityState === "visible", company: "Remote", title, url: location.href, description };
+    }
+  }
+];
+
+function isSupportedJobUrl(url) {
+  return JOB_READERS.some((r) => {
+    try {
+      return r.match(url);
+    } catch {
+      return false;
+    }
+  });
+}
+
+// The job in the tab being looked at — any one of the sites JOB_READERS
+// knows, not just LinkedIn. A tab that is minimised or covered counts as
+// long as it is the only one.
+async function catchJobFromTabs() {
+  const tabs = (await chrome.tabs.query({})).filter((t) => isSupportedJobUrl(t.url || ""));
+  if (!tabs.length) {
+    throw new Error('No supported job page is open in this profile — open the job (LinkedIn, or an "Apply" page from a job board) and try again.');
+  }
+  const read = [];
+  for (const tab of tabs) {
+    const reader = JOB_READERS.find((r) => {
+      try {
+        return r.match(tab.url || "");
+      } catch {
+        return false;
+      }
+    });
+    if (!reader) continue;
+    try {
+      const [result] = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: reader.read });
+      if (result?.result) read.push(result.result);
+    } catch {
+      /* this tab couldn't be read (closed mid-check, a chrome:// tab, …) — keep checking the others */
+    }
+  }
+  const job = read.find((r) => r.visible) || (read.length === 1 ? read[0] : null);
+  if (!job) throw new Error("Several job tabs are open — bring the one you want to the front and try again.");
+  if (!job.company || !job.title || !job.description) {
+    throw new Error("That tab shows no job yet — open the job, so its description shows, and try again.");
+  }
+  const { visible, ...found } = job;
+  return found;
+}
+
+// Manual Generate's own duplicate check, resume build and save — the same
+// per-profile pipeline the feed's own buildFor()/checkExisting()/saveJob()
+// already run for every caught job, just for the one job pasted in here
+// instead of one read off a board. (Manual Generate used to run this way
+// too, then moved to the desktop app over bridge.js's local socket to dodge
+// Chrome's MV3 service-worker kill, then moved to sendAppRequest/
+// trackedAppRequest when that socket was replaced by the backend relay —
+// now that there is no longer any app answering it, it is back here, on the
+// same footing as the feed path it already shares these functions with.)
+// requestId lets the panel match this to the right click even if its
+// connection to this worker goes stale meanwhile (a real possibility across
+// a worker restart).
+function announceManualResult(requestId, payload) {
+  const tagged = { ...payload, requestId };
+  broadcast({ type: "MANUAL_RESULT", requestId, payload: tagged });
+  return tagged;
+}
+
+// So the panel's status line (sidepanel.js's showManualStatus, driven off
+// GEN_PROGRESS) reflects what this worker is actually doing right now,
+// rather than guessing from the click alone -- "Sending information to the
+// extension…" (shown locally, before this worker has even answered) is all
+// the panel can honestly say on its own; everything after that is real
+// progress only this side knows about.
+function announceManualProgress(requestId, text) {
+  broadcast({ type: "GEN_PROGRESS", requestId, text });
+}
+
+// The pasted text, as the markup /save-data stores in job_des. Typed text has
+// no HTML of its own, so its blank lines are turned into paragraphs and its
+// single newlines into breaks, escaped first so a posting that mentions a tag
+// cannot inject one.
+function manualDescriptionHtml(text) {
+  return text
     .split(/\n{2,}/)
     .map((block) => block.trim())
     .filter(Boolean)
     .map((block) => `<p>${escapeHtml(block).replace(/\n/g, "<br>")}</p>`)
     .join("\n");
+}
 
-// One at a time: a second Generate while the first is still with the model
-// would spend the key twice on work the panel has nowhere to show.
-let manualBusy = false;
-
-async function generateManual(input) {
+async function generateManual(input, requestId) {
   const company = String(input?.company || "").trim();
   const title = String(input?.title || "").trim();
   const url = String(input?.url || "").trim();
   const description = String(input?.description || "").trim();
-
   if (!company || !title || !description) {
     return { ok: false, error: "company, job title and job description are all required" };
   }
-  if (manualBusy) return { ok: false, error: "the last one is still being written" };
 
-  manualBusy = true;
-  holdAwake();
+  const selection = await selectedProfiles();
+  if (!selection.ok) return { ok: false, error: selection.error };
+
+  const { signal, done } = trackedSignal();
   try {
-    await migrateLegacySettings();
-    const selection = await selectedProfiles();
-    if (!selection.ok) return { ok: false, error: selection.error };
-
-    // Asked before the model is, so a posting a profile's tab already holds
-    // costs that profile no API call. A check that fails fails open, as on
-    // the feed: the job goes ahead and the error is reported beside the result.
+    announceManualProgress(requestId, "Checking whether the collector already has this job…");
     const job = { href: url, company, title };
-    const check = await checkExisting(job, undefined, selection.profiles);
+    const check = await checkExisting(job, signal, selection.profiles);
+    if (check.stopped) return { ok: false, stopped: true };
     if (!check.pending.length) {
-      return { ok: true, duplicate: true, existingOn: check.existing, results: [] };
+      return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
     }
 
-    const detail = {
-      ok: true,
-      descriptionFound: true,
-      descriptionText: description,
-      descriptionHtml: manualDescriptionHtml(description)
-    };
+    const detail = { ok: true, descriptionFound: true, descriptionText: description, descriptionHtml: manualDescriptionHtml(description) };
 
-    // One profile at a time, as the queue does. Same rule as the queue too:
-    // nothing is sent for a profile unless its resume built, so a failed
-    // generation leaves that tab untouched rather than storing a job with no
-    // documents against it. Deliberately not counted into the queue's tally:
-    // that strip reports what the feed run did, and a hand-typed job is not
-    // part of one.
     const results = [];
     for (const profile of check.pending) {
-      const tell = (stage) => broadcast({ type: "MANUAL_STATUS", stage, profile: profile.name });
-      tell("generating");
-      const resume = await generateResume(writerFor(selection.settings, profile), detail, undefined, tell);
-      const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
-      if (resume.ok) {
-        tell("saving");
-        result.save = await saveJob(job, detail, resume, undefined, profile.name);
-      }
+      announceManualProgress(requestId, `Communicating with ChatGPT for ${profile.name}…`);
+      const result = await buildFor(job, detail, profile, signal);
+      if (result.stopped) return { ok: false, stopped: true };
       results.push(result);
     }
 
-    return { ok: true, duplicate: false, results, existingOn: check.existing, checkError: check.error };
+    return announceManualResult(requestId, {
+      ok: true,
+      duplicate: false,
+      results,
+      existingOn: check.existing,
+      checkError: check.error
+    });
   } finally {
-    manualBusy = false;
-    releaseAwake();
+    done();
   }
 }
 
@@ -3247,7 +4169,7 @@ const MAX_RECRUITERS = 2000;
 const GMAIL_LOAD_TIMEOUT = 45000;
 const FILL_ATTEMPTS = 4;
 const SEND_CONFIRM_TIMEOUT = 30000;
-const RECRUITER_SENDS_ENDPOINT = `${API_BASE}/api/recruiter-sends`;
+const recruiterSendsEndpoint = () => `${apiBase}/api/recruiter-sends`;
 
 const isEmail = (s) => /^[^\s@<>()"',;]+@[^\s@<>()"',;]+\.[^\s@<>()"',;]+$/.test(s);
 const addressKey = (address) => String(address || "").trim().toLowerCase();
@@ -3377,14 +4299,14 @@ async function clearRecruiters(profileId) {
 // The addresses the database holds a sent email for, from these profiles.
 async function sentAddresses(profiles) {
   try {
-    const res = await fetch(RECRUITER_SENDS_ENDPOINT, { signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
+    const res = await fetch(recruiterSendsEndpoint(), { headers: COLLECTOR_HEADERS, signal: AbortSignal.timeout(SAVE_TIMEOUT_MS) });
     const data = await res.json().catch(() => null);
     if (!res.ok || !Array.isArray(data?.sends)) return { ok: false, error: `HTTP ${res.status} ${res.statusText}` };
     const ids = new Set(profiles.map((p) => String(p.id)));
     const mine = data.sends.filter((s) => s.profile_id == null || ids.has(String(s.profile_id)));
     return { ok: true, addresses: new Set(mine.map((s) => addressKey(s.email_address))) };
   } catch (err) {
-    return { ok: false, error: describeFetchError(err, RECRUITER_SENDS_ENDPOINT) };
+    return { ok: false, error: describeFetchError(err, recruiterSendsEndpoint()) };
   }
 }
 
@@ -3398,15 +4320,15 @@ async function saveRecruiterSend(send) {
   for (const record of waiting) {
     try {
       if (error) throw new Error(error);
-      const res = await fetch(RECRUITER_SENDS_ENDPOINT, {
+      const res = await fetch(recruiterSendsEndpoint(), {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", ...COLLECTOR_HEADERS },
         body: JSON.stringify(record),
         signal: AbortSignal.timeout(SAVE_TIMEOUT_MS)
       });
       if (!res.ok) throw new Error(`HTTP ${res.status} ${res.statusText}`);
     } catch (err) {
-      error = error || describeFetchError(err, RECRUITER_SENDS_ENDPOINT);
+      error = error || describeFetchError(err, recruiterSendsEndpoint());
       left.push(record);
     }
   }
@@ -3783,7 +4705,7 @@ async function preflight(options = {}) {
   const sourceKey = options.source || "jobright";
   const source = SOURCES[sourceKey];
   if (!source) {
-    add("board", "Job board", "fail", `${sourceKey} has no fetcher yet — pick Jobright, Dice, Glassdoor, Himalayas, Indeed or ZipRecruiter`);
+    add("board", "Job board", "fail", `${sourceKey} has no fetcher yet — pick Jobright, Dice, Glassdoor, GrabJobs, CodeMind Jobs, Himalayas, Indeed or ZipRecruiter`);
   } else if (source.searched && !searchTerms(options.search).length) {
     add("board", "Job board", "fail", `${source.name}: no search set — add one under Search Settings`);
   } else {
@@ -3802,72 +4724,60 @@ async function preflight(options = {}) {
     return { ready: !checks.some((c) => c.state === "fail"), checks };
   }
 
-  await migrateLegacySettings();
-  const settings = await getSettings();
-
-  // The collector, and the profiles it holds.
-  const list = await listProfiles();
-  if (!list.ok) {
-    add("collector", "Collector (localhost:4500)", "fail", `not reachable — ${list.error}`);
-  } else {
-    add("collector", "Collector (localhost:4500)", "ok", `${list.profiles.length} dashboard profile${list.profiles.length === 1 ? "" : "s"}`);
-  }
-
-  let profiles = [];
-  const linked = list.ok ? await linkedProfile(list.profiles) : null;
-  if (linked?.profile) {
-    profiles = [linked.profile];
-    add("profiles", "Profiles", "ok", `linked to this browser profile: ${linked.profile.name}`);
-  } else if (linked) {
-    add("profiles", "Profiles", "fail", LINK_GONE);
-  } else if (!settings.country || !settings.role) {
-    add("profiles", "Profiles", "fail", "no Country and Role picked — choose them in User Settings");
-  } else if (list.ok) {
-    profiles = matchingProfiles(list.profiles, settings);
-    add(
-      "profiles",
-      "Profiles",
-      profiles.length ? "ok" : "fail",
-      profiles.length
-        ? `${settings.country} / ${settings.role}: ${profiles.map((p) => p.name).join(", ")}`
-        : `no dashboard profile has Country “${settings.country}” and Role “${settings.role}”`
-    );
-  } else {
-    add("profiles", "Profiles", "warn", `${settings.country} / ${settings.role} — not checked, the collector did not answer`);
-  }
-
-  // ChatGPT.
-  add(
-    "chatgpt",
-    "ChatGPT",
-    settings.apiKey ? "ok" : "fail",
-    settings.apiKey ? `API key set · ${settings.model}` : "no API key — add it under ChatGPT Settings (the GPT button); without it no resume is written"
-  );
-
-  // Each profile's resume: its style loads, and it has a master resume to work from.
-  for (const profile of profiles) {
-    const writer = writerFor(settings, profile);
-    try {
-      await loadTemplate(writer.resumeStyle, profile.id);
-      const noMaster = writer.masterResumeMode !== "none" && !String(writer.masterResume || "").trim();
-      add(
-        `resume:${profile.id}`,
-        `Resume · ${profile.name}`,
-        noMaster ? "warn" : "ok",
-        noMaster ? `style ${writer.resumeStyle} · no master resume set — the job description goes out on its own` : `style ${writer.resumeStyle}`
-      );
-    } catch (err) {
-      add(`resume:${profile.id}`, `Resume · ${profile.name}`, "fail", err?.message || String(err));
-    }
-  }
+  // Collector reachability, which bid profile is linked, and ChatGPT
+  // readiness — read directly now (see checklistFor below); there is no
+  // longer an app on the other end of a socket to ask for them.
+  for (const c of await checklistFor()) add(c.id, c.label, c.state, c.detail);
 
   return { ready: !checks.some((c) => c.state === "fail"), checks };
+}
+
+// The collector/profile/ChatGPT lines of the readiness checklist above —
+// the same ground selectedProfiles()/getSettings() already cover for an
+// actual run, just read up front and all at once.
+async function checklistFor() {
+  const checks = [];
+  const add = (id, label, state, detail) => checks.push({ id, label, state, detail });
+
+  const list = await listProfiles();
+  if (!list.ok) {
+    add("collector", "Collector", "fail", `not reachable — ${list.error}`);
+  } else {
+    add("collector", "Collector", "ok", `${list.profiles.length} dashboard profile${list.profiles.length === 1 ? "" : "s"}`);
+  }
+
+  const { linkedBidProfile: linkedId = null } = await chrome.storage.local.get("linkedBidProfile");
+  if (!linkedId) {
+    add("profiles", "Profiles", "fail", "no bid profile linked to this browser profile — link one under Browser Profile");
+  } else if (!list.ok) {
+    add("profiles", "Profiles", "warn", "not checked — the collector did not answer");
+  } else {
+    const profile = list.profiles.find((p) => String(p.id) === String(linkedId));
+    if (profile) add("profiles", "Profiles", "ok", `linked to this browser profile: ${profile.name}`);
+    else add("profiles", "Profiles", "fail", LINK_GONE);
+  }
+
+  // The ChatGPT key/model/method are server-owned now (see the bot app's own
+  // ChatGPT & extensions settings) — this extension only holds a connector
+  // token, not the backend's admin key, so it genuinely cannot check the
+  // server's own readiness from here. This used to check a per-install
+  // local setting instead, which stopped being what GENERATE_CONTENT
+  // actually reads a while ago, so it had been reporting a false "no API
+  // key" even when the server was configured correctly.
+  add("chatgpt", "ChatGPT", "ok", "resolved by the server when a job is generated — configure the key under the bot app's ChatGPT & extensions settings");
+
+  return checks;
 }
 // ---------------------------------------------------------------------------
 // Panel API
 // ---------------------------------------------------------------------------
 
-async function handle(msg) {
+// Exported for server-link.js's own extRequest dispatch (the backend asking
+// this extension to drive a real ChatGPT tab) — this and server-link.js's
+// import of it below form a circular ES module pair with background.js, safe
+// here because handle() is only ever called later, from an async WS
+// callback, never during either module's own top-level evaluation.
+export async function handle(msg) {
   switch (msg?.type) {
     // With the human check being waited on, if there is one, so a panel
     // opened mid-pause says so.
@@ -3876,13 +4786,32 @@ async function handle(msg) {
       return { ok: true, jobs, verifyPause };
     }
 
+    // The desktop app's own storage proxy for the server-relay transport
+    // (engine.js's createServerExtEngineInstance) -- there is no socket the
+    // app owns to read/write this extension's chrome.storage.local
+    // directly, so it goes through the same extRequest channel as every
+    // other panel action. syncLinkedProfile() (main.js) is what actually
+    // calls this, to push `linkedBidProfile` into the real extension
+    // storage linkedProfile() reads.
+    case "STORAGE_LOCAL_GET": {
+      const value = await chrome.storage.local.get(msg.keys ?? null);
+      return { ok: true, value };
+    }
+
+    case "STORAGE_LOCAL_SET": {
+      await chrome.storage.local.set(msg.items || {});
+      return { ok: true };
+    }
+
     // The panel's "Show the tab" while a run waits on a human check.
     case "FOCUS_VERIFY":
       if (verifyPause) await focusTab(verifyPause.tabId);
       return { ok: true, pause: verifyPause };
 
-    case "PREFLIGHT":
-      return { ok: true, ...(await preflight(msg.options)) };
+    case "PREFLIGHT": {
+      const result = await preflight(msg.options);
+      return result.stopped ? { ok: false, stopped: true } : { ok: true, ...result };
+    }
 
     // Opening the URL and starting the stream are one action, so the panel
     // only has to say "start".
@@ -3893,7 +4822,7 @@ async function handle(msg) {
       const sourceKey = msg.options?.source || "jobright";
       const source = SOURCES[sourceKey];
       if (!source) {
-        return { ok: false, error: `${sourceKey} is not supported yet — only Jobright, Dice, Glassdoor, Himalayas, Indeed and ZipRecruiter` };
+        return { ok: false, error: `${sourceKey} is not supported yet — only Jobright, Dice, Glassdoor, GrabJobs, CodeMind Jobs, Himalayas, Indeed and ZipRecruiter` };
       }
 
       // The panel's search terms, searched one after the other.
@@ -3934,11 +4863,12 @@ async function handle(msg) {
           .catch((err) => wasStopped(err) || signal.aborted || reportFeedError(err));
         drainChecks();
         if (visitEnabled) buildNow();
-        return { ok: true, tabId: null, visitEnabled, saveEnabled, captureMode, terms, endpoint: SAVE_ENDPOINT };
+        return { ok: true, tabId: null, visitEnabled, saveEnabled, captureMode, terms, endpoint: saveEndpoint() };
       }
 
       const tabId = await openFeedTab(source, searchPageUrl(source, search, terms[0]));
-      const reply = await tell(tabId, { type: "START_STREAM", options: msg.options }, source.script);
+      const startOptions = startOptionsFor(source, search, terms[0], msg.options);
+      const reply = await tell(tabId, { type: "START_STREAM", options: startOptions }, source.script);
 
       // A human check in front of the list is waited out on its own, not
       // here: the panel would otherwise sit on "Opening…" for as long as it
@@ -3947,7 +4877,7 @@ async function handle(msg) {
       if (reply?.blocked) {
         const signal = runSignal();
         waitForHumanCheck(tabId, source.script, signal, "search")
-          .then(() => streamFeed(tabId, source, msg.options, signal))
+          .then(() => streamFeed(tabId, source, startOptions, signal))
           .catch((err) => wasStopped(err) || reportFeedError(err));
       }
 
@@ -3958,7 +4888,7 @@ async function handle(msg) {
       if (visitEnabled) buildNow();
 
       return {
-        ok: true, tabId, visitEnabled, saveEnabled, captureMode, terms, endpoint: SAVE_ENDPOINT, ...reply
+        ok: true, tabId, visitEnabled, saveEnabled, captureMode, terms, endpoint: saveEndpoint(), ...reply
       };
     }
 
@@ -3983,6 +4913,28 @@ async function handle(msg) {
       return { ok: true, stoppedFeed, pending: queue.length };
     }
 
+    // Everything STOP does, plus the one kind of "stuck" STOP was never able
+    // to reach: a Manual Generate waiting on a real ChatGPT call or a slow
+    // collector that never comes back. That runs outside the feed/queue STOP
+    // already covers, so it needed its own abort path — see trackedSignal()
+    // above.
+    case "FORCE_STOP": {
+      visitEnabled = false;
+      building = false;
+      abortRun();
+
+      const stopped = await Promise.all(
+        (await feedTabIds()).map((id) =>
+          chrome.tabs.sendMessage(id, { type: "STOP_STREAM" }).then(() => true, () => false)
+        )
+      );
+      queueStatus({ stopped: true });
+
+      abortInFlightRequests();
+
+      return { ok: true, stoppedFeed: stopped.some(Boolean), pending: queue.length };
+    }
+
     case "SET_VISIT":
       visitEnabled = !!msg.enabled;
       if (!visitEnabled) queue.length = 0;
@@ -4001,12 +4953,14 @@ async function handle(msg) {
     case "SET_SETTINGS":
       return { ok: true, settings: await setSettings(msg.patch) };
 
-    // Every profile, and the styles each has added: { [profileId]: [{ name }] }.
+    // Every profile, and the styles added so far — the same list for every
+    // profile, since an added style is shared by all of them:
+    // { [profileId]: [{ name }] }.
     case "GET_PROFILES": {
       const list = await listProfiles();
       if (!list.ok) return list;
-      const { profileStyles = {} } = await chrome.storage.local.get("profileStyles");
-      const styles = Object.fromEntries(list.profiles.map((p) => [p.id, listCustomStyles(profileStyles[p.id] || {})]));
+      const shared = listCustomStyles(await getProfileStyles());
+      const styles = Object.fromEntries(list.profiles.map((p) => [p.id, shared]));
       return { ...list, styles };
     }
 
@@ -4025,8 +4979,19 @@ async function handle(msg) {
     case "REMOVE_STYLE":
       return { ok: true, ...(await removeCustomStyle(msg.profileId, msg.name)) };
 
+    // Talks to OpenAI (or the user's own ChatGPT tab) directly — the
+    // extension's own leg now, same as the real generate/save path.
     case "TEST_CONNECTION":
-      return await testConnection(msg.apiKey, msg.model);
+      return msg.method === "auto"
+        ? await askChatGptTab(TEST_MESSAGE, {
+            sessionMode: msg.chatgptSession,
+            modelLabel: msg.chatgptModel,
+            timeoutMs: CHAT_TEST_TIMEOUT_MS,
+            batch: true
+          }).then((r) =>
+            r.ok ? { ok: true, reply: r.text, model: msg.chatgptModel || "chatgpt" } : { ok: false, error: r.error || "no answer from the ChatGPT tab" }
+          )
+        : await testConnection(msg.apiKey, msg.model);
 
     // The models the given key can use, asked of OpenAI and kept.
     case "LIST_MODELS":
@@ -4084,11 +5049,36 @@ async function handle(msg) {
       saveEnabled = !!msg.enabled;
       return { ok: true, saveEnabled };
 
-    // Manual mode's Generate. Runs the generate-and-save pass on typed input
+    // Manual mode's Generate. Forwards to the app (see generateManual above)
     // and answers with both outcomes; it never throws, so the panel always has
     // something to report against the job.
     case "GENERATE_MANUAL":
-      return generateManual(msg.job);
+      return generateManual(msg.job, msg.requestId);
+
+    // The one piece of a Manual (or feed) generate that genuinely has to run
+    // here: typing a prompt into a real ChatGPT browser tab and reading the
+    // answer back. The app calls this when a profile's ChatGPT method is
+    // "auto" (no API key) — see bid-profiles.js's completeChat. askChatGptTab
+    // itself is unchanged; this is just the message wiring for it.
+    case "CHATGPT_TAB_RUN":
+      return askChatGptTab(msg.prompt, {
+        sessionMode: msg.sessionMode,
+        modelLabel: msg.modelLabel,
+        timeoutMs: msg.timeoutMs,
+        batch: msg.batch
+      });
+
+    // Manual's Catch Job, for a profile reached through the connector
+    // extension — the same read desktop-app/src/mcp-browser.js's catchJob()
+    // does for a CDP connection, just driven over chrome.tabs/chrome.scripting
+    // instead of chrome-devtools-mcp, since that's all a real installed
+    // extension has to read a tab with.
+    case "CATCH_JOB":
+      try {
+        return { ok: true, job: await catchJobFromTabs() };
+      } catch (err) {
+        return { ok: false, error: err?.message || String(err) };
+      }
 
     case "GET_LINKED_PROFILE": {
       const { linkedBidProfile: id = null } = await chrome.storage.local.get("linkedBidProfile");

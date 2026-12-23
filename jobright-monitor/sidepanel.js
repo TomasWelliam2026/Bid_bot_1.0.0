@@ -11,6 +11,7 @@ const listEl = $("list");
 const statusEl = $("status");
 const startEl = $("start");
 const stopEl = $("stop");
+const forceStopEl = $("forceStop");
 const queueEl = $("queue");
 
 // Keep in step with MAX_ITEMS in content.js and MAX_STORED in background.js.
@@ -45,33 +46,42 @@ function syncButtons() {
 // Job board
 //
 // The picker under Auto/Manual says where Auto fetches jobs from. Jobright,
-// Dice, Glassdoor, Indeed and ZipRecruiter each have a content script; Indeed
-// opens at the search the form below asks for rather than a fixed page.
+// CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed, LinkedIn and ZipRecruiter
+// each have a content script; every searched board but Jobright opens at the
+// search the form below asks for — CodeMind Jobs by driving its own search
+// form in place rather than a URL, since it keeps no search in its address
+// at all.
 // Monster can be picked but has no fetcher yet, so Start stays off and the
 // panel says why. The choice is remembered in this panel's own storage.
 // ---------------------------------------------------------------------------
 
 const SOURCE_NAMES = {
   jobright: "Jobright",
+  codemind: "CodeMind Jobs",
   dice: "Dice",
   glassdoor: "Glassdoor",
+  grabjobs: "GrabJobs",
   himalayas: "Himalayas",
   indeed: "Indeed",
+  linkedin: "LinkedIn",
   monster: "Monster",
   ziprecruiter: "ZipRecruiter"
 };
-const SUPPORTED_SOURCES = new Set(["jobright", "dice", "glassdoor", "himalayas", "indeed", "ziprecruiter"]);
+const SUPPORTED_SOURCES = new Set(["jobright", "codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "linkedin", "ziprecruiter"]);
 // Boards the search form applies to. Jobright's feed is its own recommendations.
-const SEARCHABLE_SOURCES = new Set(["dice", "glassdoor", "himalayas", "indeed", "ziprecruiter"]);
+const SEARCHABLE_SOURCES = new Set(["codemind", "dice", "glassdoor", "grabjobs", "himalayas", "indeed", "linkedin", "ziprecruiter"]);
 // Boards searched through an API: no tab, so no browser needed.
 const API_SOURCES = new Set(["himalayas"]);
 // What the status line says while a run opens that board's page.
 const SOURCE_OPENING = {
   jobright: "Opening jobright.ai/jobs/recommend…",
+  codemind: "Opening the CodeMind Jobs search…",
   dice: "Opening the Dice job search…",
   glassdoor: "Opening the Glassdoor job search…",
+  grabjobs: "Opening the GrabJobs job search…",
   himalayas: "Searching Himalayas…",
   indeed: "Opening the Indeed job search…",
+  linkedin: "Opening the LinkedIn job search…",
   ziprecruiter: "Opening the ZipRecruiter job search…"
 };
 const SOURCE_KEY = "jobSource";
@@ -93,14 +103,46 @@ try {
 // rendered error instead.
 // ---------------------------------------------------------------------------
 
+// How long this panel waits before giving up on its own, as a last resort —
+// chrome.runtime.sendMessage's own promise can simply never settle at all
+// (neither resolve nor reject) if this panel's connection to the service
+// worker is orphaned, which happens after reloading the extension while the
+// panel was already open: the worker restarts, but this already-open page
+// can be left talking to a dead port. Without this, a button disabled while
+// its request is in flight (Test Connection, Start, …) stayed disabled
+// forever, with nothing — not even an error — ever telling the user why.
+// Generous on purpose: several of these calls are meant to wait minutes for
+// a real answer (see bid-profiles.js's own timeouts) and must not be cut off
+// before they would have succeeded; this is only the backstop for when the
+// underlying promise is truly never going to settle at all.
+const SEND_TIMEOUT_MS = 11 * 60 * 1000;
+
 async function send(msg) {
   try {
-    const reply = await chrome.runtime.sendMessage(msg);
+    const reply = await Promise.race([
+      chrome.runtime.sendMessage(msg),
+      new Promise((_, reject) => setTimeout(() => reject(new Error("no reply — try closing and reopening this panel")), SEND_TIMEOUT_MS))
+    ]);
     if (reply === undefined) throw new Error("no reply from the extension service worker");
     return reply;
   } catch (err) {
     return { ok: false, error: err?.message || String(err) };
   }
+}
+
+// Right after switching to a different extension-paired profile, that
+// profile's connection can still be waking back up (its Manifest V3 service
+// worker had gone idle — see bridge.js's keep-alive) — a request made in
+// that narrow window times out even though the pairing itself is fine. A
+// couple of quick, silent retries ride out that gap instead of surfacing a
+// false "could not load" on the very first attempt.
+async function sendWithRetry(msg, attempts = 2, delayMs = 1000) {
+  let reply = await send(msg);
+  for (let i = 1; !reply.ok && i < attempts; i++) {
+    await new Promise((r) => setTimeout(r, delayMs));
+    reply = await send(msg);
+  }
+  return reply;
 }
 
 function setStatus(text, kind = "") {
@@ -228,15 +270,25 @@ function clearStage() {
 
 function addDetail(key, detail) {
   const li = rendered.get(key);
-  if (!li || li.dataset.detailed) return;
+  // Either case leaves the row exactly as it was, with no visible sign a
+  // reading ever came back for it — the two shapes "a job just sits at no
+  // link forever" can take with nothing else wrong. Surfaced on the status
+  // line (the one place still guaranteed to be on screen) since there is no
+  // row left to put it on, or none safe to touch twice.
+  if (!li) return void setStatus(`A job finished reading but its card is gone from the list (${key.split("␟")[0]})`, "err");
+  if (li.dataset.detailed) return void setStatus(`A job's reading arrived twice (${key.split("␟")[0]}) — the first one is what's shown`, "err");
   li.dataset.detailed = "1";
   if (stageEl?.parentNode === li) clearStage();
 
-  // ZipRecruiter's card carries no permalink of its own — the job's real
-  // link is the address the browser is actually left on once the card is
-  // clicked and its description comes up, known only now that it has been
-  // read. The title becomes (or stays) a link to exactly that.
-  if (li.dataset.source === "ziprecruiter" && detail?.url) {
+  // ZipRecruiter's and LinkedIn's cards carry no permalink of their own —
+  // the job's real link is known only once it has actually been read: the
+  // address the browser is left on once the card is clicked and its
+  // description comes up (detail.url), or, on LinkedIn, the real
+  // employer-site address decoded out of the "Apply on company website"
+  // link (detail.applyUrl) — see catchUrlOf in background.js. The title
+  // becomes (or stays) a link to exactly that.
+  const sourceUrl = li.dataset.source === "linkedin" ? detail?.applyUrl || detail?.url : li.dataset.source === "ziprecruiter" ? detail?.url : null;
+  if (sourceUrl) {
     let title = li.querySelector(".job-title");
     if (title && title.tagName !== "A") {
       const a = document.createElement("a");
@@ -246,9 +298,21 @@ function addDetail(key, detail) {
       title = a;
     }
     if (title) {
-      title.href = detail.url;
+      title.href = sourceUrl;
       title.target = "_blank";
       title.rel = "noreferrer";
+    }
+    // addJob already rendered a "no link" meta note for these two boards —
+    // true at the time (their cards never carry one), but stale now that one
+    // has actually been found. Drop just that word from the note, keeping
+    // "no company found" beside it if that is still true.
+    const meta = li.querySelector(".job-meta");
+    if (meta) {
+      const left = meta.textContent
+        .split(" · ")
+        .filter((part) => part !== "no link");
+      if (left.length) meta.textContent = left.join(" · ");
+      else meta.remove();
     }
   }
 
@@ -373,12 +437,15 @@ function appendOutcomes(container, results) {
   for (const r of results) {
     const who = whoOf(r);
     if (!r.resume?.ok) {
+      // One pill, not two saying almost the same thing: the save is gated on
+      // the resume, so "nothing sent" is always true whenever this fires —
+      // worth knowing, not worth its own separate line every time.
       container.appendChild(
-        tag(r.resume?.skipped ? "job-note" : "job-note warn", `${who}No resume: ${r.resume?.error || "unknown"}`)
+        tag(
+          r.resume?.skipped ? "job-note" : "job-note warn",
+          `${who}No resume, nothing sent — ${r.resume?.error || "unknown"}`
+        )
       );
-      // The save is gated on the resume, so this one went nowhere. Said
-      // plainly rather than leaving it with no outcome at all.
-      container.appendChild(tag("job-note warn", `${who}Not sent — nothing is saved without a resume`));
       continue;
     }
     for (const w of r.resume.warnings || []) container.appendChild(tag("job-note warn", `${who}${w}`));
@@ -536,7 +603,22 @@ chrome.runtime.onMessage.addListener((msg) => {
     queueRunning = s.draining;
     syncButtons();
     showStage(s.active);
-    queueEl.hidden = !s.draining && !s.pending;
+    // Real progress is coming through, so whatever preflight last reported
+    // (even a failed check) is stale now — fold the banner back to quiet.
+    if (s.draining && !preflightEl.hidden && preflightEl.className.includes("fail")) {
+      preflightSummaryEl.textContent = "✓ Running";
+      preflightEl.className = "preflight ok";
+      preflightEl.open = false;
+      showPreflightList();
+    }
+    // Left up once a run has reported anything at all, rather than only
+    // while draining or pending — this is the one place that says whether
+    // the build queue ever actually started on a job, so a run that looks
+    // stuck with no visible error (a job's own row silently never gets its
+    // detail) is diagnosable from the tally alone: visited stuck at 0 means
+    // drain() never ran for it; visited > 0 with the row still blank points
+    // at JOB_DETAIL reaching the panel for the wrong key instead.
+    if (s.draining || s.pending || s.visited || s.saved || s.skipped || s.generated) queueEl.hidden = false;
     const tally = captureRun
       ? `${s.visited} read and captured`
       : `${s.visited} read · ${s.generated} written · ${s.saved} saved · ${s.skipped} filtered out`;
@@ -558,6 +640,30 @@ chrome.runtime.onMessage.addListener((msg) => {
     if (msg.stage === "waiting") showManualStatus(`${who}Waiting for data from ChatGPT — this takes as long as the model does…`);
     if (msg.stage === "building") showManualStatus(`${who}Answer received — building the resume…`);
     if (msg.stage === "saving") showManualStatus(`${who}Resume built — sending it to localhost:4500…`);
+    return false;
+  }
+
+  // The same outcome generateManual()'s own reply carries, pushed again on a
+  // channel the panel listens on continuously rather than one tied to the
+  // single request that started it — so it still gets through even if that
+  // request's port went stale partway through (a real ChatGPT call can run
+  // long enough for the service worker to idle out and restart once), which
+  // otherwise left a completed, saved resume reported as stuck "pending"
+  // forever. settleManualResult (below) is shared with the direct reply path
+  // and only acts on whichever of the two arrives first for this requestId.
+  if (msg?.type === "MANUAL_RESULT") {
+    settleManualResult(msg.requestId, msg.payload);
+    return false;
+  }
+
+  // background.js's own running commentary on a Manual Generate in flight
+  // (announceManualProgress) — stale once a newer click starts (checked the
+  // same way settleManualResult already guards MANUAL_RESULT against one).
+  if (msg?.type === "GEN_PROGRESS") {
+    if (msg.requestId === pendingManualRequestId) {
+      manualProgressSeenFor = msg.requestId;
+      showManualStatus(msg.text);
+    }
     return false;
   }
 
@@ -656,6 +762,7 @@ function showPreflight(checks) {
 
 async function runPreflight(options) {
   const reply = await send({ type: "PREFLIGHT", options });
+  if (reply.stopped) return { stopped: true };
   const checks = reply.ok ? reply.checks : [{ key: "worker", label: "Bid Bot", state: "fail", detail: reply.error }];
   // The desktop app adds the one thing only it knows: the browser. An API
   // board works without one.
@@ -682,6 +789,9 @@ startEl.addEventListener("click", async () => {
   setStatus("Checking everything a run needs…", "live");
   const ready = await runPreflight({ source: jobSource, search, capture });
   syncButtons();
+  // Force Stop already set the status and reset the buttons while this was
+  // in flight — leave it as is instead of overwriting it with "Not started".
+  if (ready?.stopped) return;
   if (!ready) {
     setStatus("Not started — fix the items marked ✕, then press Start again.", "err");
     if (search && !search.role) {
@@ -727,6 +837,26 @@ stopEl.addEventListener("click", async () => {
       : `Stopped with errors: ${reply.error}`,
     reply.ok ? "" : "err"
   );
+});
+
+// Stop only ever reaches the feed and the visit queue — both already gone
+// the moment either one isn't actually running, which is exactly when
+// something else can get stuck with no Stop to press: a preflight check
+// waiting on the app, or a Manual Generate waiting on a real ChatGPT call.
+// Force Stop resets this panel immediately, not waiting on a round trip, and
+// separately tells the worker to cancel whatever it was waiting on too —
+// so it always works, no matter what the buttons above look like right now.
+forceStopEl.addEventListener("click", () => {
+  feedRunning = false;
+  queueRunning = false;
+  verifyPaused = false;
+  verifyNoticeEl.hidden = true;
+  syncButtons();
+  manualGenerateEl.disabled = false;
+  pendingManualRequestId = null;
+  if (catchJobEl) catchJobEl.disabled = false;
+  setStatus("Force stopped.");
+  send({ type: "FORCE_STOP" }).catch(() => {});
 });
 
 // ---------------------------------------------------------------------------
@@ -883,19 +1013,65 @@ function restoreSearch() {
 
 restoreSearch();
 
+// ---------------------------------------------------------------------------
+// Settings panels slide open/closed (ChatGPT, User, Search, and the desktop
+// app's Browser Profile) instead of popping — see .gpt-panel in
+// sidepanel.css for the transition itself. `hidden` stays the one true
+// record of whether a panel is actually visible: set the instant a panel
+// opens, since there is nothing to wait for; only once a closing panel's
+// slide has actually finished, since display:none would otherwise cut the
+// animation off before it is seen. Call this last in a showXPanel function,
+// after anything that changes what the panel's open height will be (filling
+// its fields, loading a list), so the height it slides to is the real one.
+// ---------------------------------------------------------------------------
+function setPanelVisible(el, open) {
+  if (open) {
+    el.hidden = false;
+    el.classList.add("slide-animating");
+    el.style.maxHeight = "0px";
+    void el.offsetHeight; // commits the 0px above before the target below starts the transition
+    const target = el.scrollHeight;
+    el.classList.add("slide-open");
+    el.style.maxHeight = `${target}px`;
+    el.addEventListener(
+      "transitionend",
+      () => {
+        el.classList.remove("slide-animating");
+        el.style.maxHeight = "none"; // free to grow after — a picked model, a loaded list
+      },
+      { once: true }
+    );
+  } else {
+    if (el.hidden) return;
+    el.classList.add("slide-animating");
+    el.style.maxHeight = `${el.scrollHeight}px`;
+    void el.offsetHeight;
+    el.classList.remove("slide-open");
+    el.style.maxHeight = "0px";
+    el.addEventListener(
+      "transitionend",
+      () => {
+        el.classList.remove("slide-animating");
+        el.hidden = true;
+        el.style.maxHeight = "";
+      },
+      { once: true }
+    );
+  }
+}
+
 // Search Settings: the icon opens and closes the panel, always on what is
 // saved; Save stores it and closes it. Only one settings panel is open at once.
 const searchPanelEl = $("searchPanel");
 const openSearchEl = $("openSearch");
 
 function showSearchPanel(open) {
-  searchPanelEl.hidden = !open;
   openSearchEl.setAttribute("aria-expanded", String(open));
   restoreSearch();
   if (open) {
-    showGptPanel(false);
     showUserPanel(false);
   }
+  setPanelVisible(searchPanelEl, open);
 }
 
 openSearchEl.addEventListener("click", () => showSearchPanel(searchPanelEl.hidden));
@@ -910,15 +1086,17 @@ function selectSource(source) {
   searchEl.hidden = !SEARCHABLE_SOURCES.has(source);
   $("searchNote").hidden = !searchEl.hidden;
   $("searchLegend").textContent = `${SOURCE_NAMES[source]} search`;
-  // Himalayas goes by country, as Indeed does, and has only remote jobs.
-  $("searchCountryField").hidden = source !== "indeed" && source !== "himalayas";
-  // Glassdoor is searched across the United States; see glassdoorSearchUrl.
+  // Himalayas and Glassdoor go by country, as Indeed does; Himalayas has only
+  // remote jobs.
+  $("searchCountryField").hidden = source !== "indeed" && source !== "himalayas" && source !== "glassdoor";
+  // Glassdoor is searched across the whole picked country, not a city; see
+  // glassdoorSearchUrl.
   $("searchLocationField").hidden = source === "glassdoor" || source === "himalayas";
   const supported = SUPPORTED_SOURCES.has(source);
   sourceNoteEl.hidden = supported;
   sourceNoteEl.textContent = supported
     ? ""
-    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, Dice, Glassdoor, Indeed and ZipRecruiter fetch jobs for now.`;
+    : `${SOURCE_NAMES[source]} is not connected yet — only Jobright, CodeMind Jobs, Dice, Glassdoor, GrabJobs, Indeed and ZipRecruiter fetch jobs for now.`;
   try {
     localStorage.setItem(SOURCE_KEY, source);
   } catch {
@@ -1036,6 +1214,20 @@ function showManualStatus(text, kind = "") {
   manualStatusEl.textContent = text;
 }
 
+// Just the result and the one number that says how good it is — this is
+// also what the desktop app's own toast notification shows verbatim (see
+// preload.js's watchFinishedActions), so no secondary explanation belongs
+// here.
+function savedMessage(results) {
+  const scores = results.map((r) => String(r.resume?.data?.atsScore ?? "").trim()).filter(Boolean);
+  if (results.length === 1) {
+    return scores[0] ? `Saved — ATS score ${scores[0]}/100` : "Saved";
+  }
+  return scores.length === results.length
+    ? `Saved for all ${results.length} profiles — ATS ${scores.join(", ")}`
+    : `Saved for all ${results.length} profiles`;
+}
+
 // The same outcomes the feed puts on a row, under the form instead: for each
 // profile, what the model gave back and whether it was sent, and the answers
 // themselves to check those against.
@@ -1065,9 +1257,7 @@ function renderManualResult({ results = [], duplicate, existingOn = [], checkErr
   // nothing was sent for that profile, so its tab has nothing half-written.
   const saved = appendOutcomes(manualResultEl, results);
   showManualStatus(
-    saved === results.length
-      ? `Saved with resume${results.length > 1 ? ` for all ${results.length} profiles` : ""} — the collector writes the PDFs from here.`
-      : `Saved for ${saved} of ${results.length} profile(s) — see below.`,
+    saved === results.length ? savedMessage(results) : `Saved for ${saved} of ${results.length} profile(s) — see below.`,
     saved === results.length ? "saved" : "warn"
   );
 
@@ -1080,6 +1270,27 @@ function renderManualResult({ results = [], duplicate, existingOn = [], checkErr
   box.appendChild(summary);
   appendAnswers(box, results);
   manualResultEl.appendChild(box);
+}
+
+// Whichever of the two answers for this requestId lands first — the direct
+// reply to the GENERATE_MANUAL call, or the MANUAL_RESULT broadcast
+// background.js sends the moment it actually finishes — wins; the other is
+// a no-op. See the MANUAL_RESULT handler above and generateManual() in
+// background.js for why there are two.
+let pendingManualRequestId = null;
+let manualProgressSeenFor = null; // requestId of the last GEN_PROGRESS actually shown
+
+function settleManualResult(requestId, reply) {
+  if (!requestId || requestId !== pendingManualRequestId) return;
+  pendingManualRequestId = null;
+  manualGenerateEl.disabled = false;
+
+  if (!reply.ok) {
+    showManualStatus(`Failed: ${reply.error}`, "warn");
+    return;
+  }
+
+  renderManualResult(reply);
 }
 
 manualGenerateEl.addEventListener("click", async () => {
@@ -1097,31 +1308,52 @@ manualGenerateEl.addEventListener("click", async () => {
     return;
   }
 
+  const requestId = `m${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`;
+  pendingManualRequestId = requestId;
   manualGenerateEl.disabled = true;
-  showManualStatus("Checking whether the collector already has this job…");
+  // The honest starting point: all this side knows right now is that the
+  // request is going out. background.js's own GEN_PROGRESS broadcasts (see
+  // announceManualProgress) take over the moment it actually starts working
+  // — "Checking whether the collector already has this job…" first, then a
+  // "Communicating with ChatGPT for …" line per profile.
+  showManualStatus("Sending information to the extension…");
+  // Covers the gap when nothing else does: a slow or just-reconnecting
+  // extension (see server-ext-link.js's own retry/grace handling) can leave
+  // this on "Sending…" for several real seconds with no GEN_PROGRESS yet —
+  // this says so instead of looking stuck, and backs off the moment real
+  // progress arrives.
+  setTimeout(() => {
+    if (pendingManualRequestId === requestId && manualProgressSeenFor !== requestId) {
+      showManualStatus("Waiting for a response…");
+    }
+  }, 2500);
 
-  const reply = await send({ type: "GENERATE_MANUAL", job: { company, title, url, description } });
+  const reply = await send({ type: "GENERATE_MANUAL", job: { company, title, url, description }, requestId });
 
-  manualGenerateEl.disabled = false;
-
-  if (!reply.ok) {
-    showManualStatus(`Failed: ${reply.error}`, "warn");
+  // A rejection generateManual() returns directly, before it ever starts
+  // anything long enough to go stale (the empty-fields check, the "already
+  // writing one" guard) carries no requestId of its own — settle it here
+  // unconditionally rather than dropping it for not matching.
+  if (!reply.requestId) {
+    pendingManualRequestId = null;
+    manualGenerateEl.disabled = false;
+    if (reply.stopped) showManualStatus("Stopped.");
+    else if (!reply.ok) showManualStatus(`Failed: ${reply.error}`, "warn");
     return;
   }
 
-  renderManualResult(reply);
+  settleManualResult(requestId, reply);
 });
 
-// Connected to an Octo Browser profile the app only reads a job from it, so
-// Auto is off and Manual gets Catch Job. It fills the form to look over before
-// Generate.
+// Connected to an Octo Browser profile: Catch Job is available (it fills the
+// form to look over before Generate), and the panel switches straight to
+// Auto, same as any other profile.
 const catchJobEl = $("catchJob");
 
 window.addEventListener("bidbot-octo-changed", () => {
   const octo = window.bidbotDesktop.octo;
   catchJobEl.hidden = !octo;
-  $("mode-auto").disabled = octo;
-  if (octo) selectMode($("mode-manual"));
+  if (octo) selectMode($("mode-auto"));
 });
 
 catchJobEl.addEventListener("click", async () => {
@@ -1158,9 +1390,6 @@ catchJobEl.addEventListener("click", async () => {
 // free-text escape hatch; country and role are picked from the profiles.
 const SETTINGS_FIELDS = ["country", "role"]; // the API key and model have their own panel and Save
 
-const CUSTOM_MODEL = "__custom__";
-const modelEl = $("model");
-const modelCustomEl = $("modelCustom");
 const saveProfileEl = $("saveProfile");
 const revertProfileEl = $("revertProfile");
 const profileStatusEl = $("profileStatus");
@@ -1179,48 +1408,31 @@ let defaults = { prompt: "", resumeStyle: "DE-1" };
 // them: ignoring case and surrounding spaces.
 const matchKey = (s) => String(s ?? "").trim().toLowerCase();
 
-// A model the list does not carry — a pinned snapshot, or one released after
-// this build — selects Custom… and shows the free-text box.
-function setModelControls(model) {
-  const known = [...modelEl.options].some((o) => o.value === model);
-  modelEl.value = known ? model : CUSTOM_MODEL;
-  modelCustomEl.value = known ? "" : model;
-  modelCustomEl.hidden = known;
-}
-
-// Only the key is trimmed — silently rewriting what was typed is worse than
-// storing it as-is.
-function readGptForm() {
-  return {
-    apiKey: $("apiKey").value.trim(),
-    model: modelEl.value === CUSTOM_MODEL ? modelCustomEl.value.trim() : modelEl.value
-  };
-}
-
 function readForm() {
   return { country: countryEl.value, role: roleEl.value };
 }
 
-function fillGptForm(settings) {
-  $("apiKey").value = settings.apiKey ?? "";
-  setModelControls(settings.model ?? "");
-}
-
 function fillForm(settings) {
-  fillGptForm(settings);
   renderChoices(settings.country, settings.role);
 }
 
 // A saved "us" shown as the dashboard's own "US" is the same pick, not an edit.
+// A profile-card edit (profileDrafts) has nothing to do with whether the
+// country/role settings themselves ever loaded -- checked first, and on its
+// own terms, so a GET_SETTINGS hiccup (savedSettings still null) can't
+// silently keep Save disabled forever for edits that are otherwise ready to
+// go, confirmed live: the per-card "unsaved" dot is already driven straight
+// off profileDrafts, so it lit up while Save/Revert stayed disabled under
+// the old all-or-nothing check below.
 const isDirty = () => {
+  if (profileDrafts.size > 0) return true;
   if (!savedSettings) return false;
   const now = readForm();
-  const changed = SETTINGS_FIELDS.some((f) =>
+  return SETTINGS_FIELDS.some((f) =>
     f === "country" || f === "role"
       ? matchKey(now[f]) !== matchKey(savedSettings[f])
       : now[f] !== (savedSettings[f] ?? "")
   );
-  return changed || profileDrafts.size > 0;
 };
 
 // Save is only offered when there is something to save, and an unsaved edit
@@ -1235,15 +1447,9 @@ function syncProfileButtons() {
     profileStatusEl.className = "hint dirty";
     profileStatusEl.textContent = "Unsaved changes.";
   } else {
-    showKeyState(savedSettings?.apiKey);
+    profileStatusEl.className = "hint";
+    profileStatusEl.textContent = "";
   }
-}
-
-function showKeyState(apiKey) {
-  profileStatusEl.className = "hint";
-  profileStatusEl.textContent = apiKey
-    ? "Key set. Resumes will be generated for jobs the collector does not have."
-    : "No key set — nothing will be saved, since a job is only sent once its resume is built.";
 }
 
 async function loadSettings() {
@@ -1257,107 +1463,7 @@ async function loadSettings() {
   savedSettings = reply.settings;
   fillForm(savedSettings);
   syncProfileButtons();
-  restoreModels(savedSettings.apiKey); // not waited for: it may ask OpenAI
 }
-
-// ---------------------------------------------------------------------------
-// The models the key can use
-//
-// The Model list starts as the built-in one in sidepanel.html. Once the key's
-// own models are loaded — asked of OpenAI by the worker, on Load models, when
-// a new key is entered, or on opening with a key whose list was never loaded
-// — it is exactly those: the names that always mean the latest version,
-// newest first, then the dated snapshots. Custom… stays for anything else.
-// ---------------------------------------------------------------------------
-
-const BUILTIN_MODELS = modelEl.innerHTML; // the HTML's own options, Custom… included
-const loadModelsEl = $("loadModels");
-const modelsStatusEl = $("modelsStatus");
-
-function showModelsStatus(text, kind = "") {
-  modelsStatusEl.hidden = !text;
-  modelsStatusEl.className = `hint ${kind}`.trim();
-  modelsStatusEl.textContent = text;
-}
-
-// Which key a kept list belongs to, by its last four characters.
-const keyEnd = (key) => String(key || "").trim().slice(-4);
-
-function describeModels(list) {
-  const when = new Date(list.loadedAt).toLocaleString(undefined, { dateStyle: "medium", timeStyle: "short" });
-  const snapshots = list.snapshots.length ? ` and ${list.snapshots.length} snapshot(s)` : "";
-  return `${list.models.length} model(s)${snapshots} available to this key · loaded ${when}`;
-}
-
-// The list's options from a loaded list, or the built-in ones with none,
-// keeping whatever model the form shows picked — a pick the new list does
-// not carry moves to Custom…, as a saved one always has.
-function renderModels(list) {
-  const picked = readForm().model;
-  if (!list) {
-    modelEl.innerHTML = BUILTIN_MODELS;
-  } else {
-    const group = (label, ids) => {
-      const g = document.createElement("optgroup");
-      g.label = label;
-      for (const id of ids) g.appendChild(new Option(id, id));
-      return g;
-    };
-    modelEl.replaceChildren();
-    if (list.models.length) modelEl.appendChild(group(`Available to your API key (${list.models.length})`, list.models));
-    if (list.snapshots.length) modelEl.appendChild(group(`Dated snapshots (${list.snapshots.length})`, list.snapshots));
-    modelEl.appendChild(new Option("Custom…", CUSTOM_MODEL));
-  }
-  setModelControls(picked);
-  syncProfileButtons();
-}
-
-async function loadModels(apiKey) {
-  apiKey = String(apiKey || "").trim();
-  if (!apiKey) {
-    showModelsStatus("Enter an API key first — the list is the models that key can use.", "warn");
-    return;
-  }
-  loadModelsEl.disabled = true;
-  showModelsStatus("Loading the models this key can use…");
-  const reply = await send({ type: "LIST_MODELS", apiKey });
-  loadModelsEl.disabled = false;
-
-  if (!reply.ok) {
-    showModelsStatus(`Could not load the models: ${reply.error}`, "warn");
-    return;
-  }
-  // The list stays as it was rather than empty out.
-  if (!reply.models.length && !reply.snapshots.length) {
-    showModelsStatus(`This key can use none of OpenAI's text models (${reply.total} model(s) in all).`, "warn");
-    return;
-  }
-  renderModels(reply);
-  showModelsStatus(describeModels(reply), "saved");
-}
-
-// On opening: the list kept for this key — or, for a key whose list was
-// never loaded, loaded now.
-async function restoreModels(apiKey) {
-  const reply = await send({ type: "GET_MODELS" });
-  const list = reply.ok ? reply.list : null;
-  if (list && apiKey && list.keyEnd === keyEnd(apiKey)) {
-    renderModels(list);
-    showModelsStatus(describeModels(list));
-  } else if (apiKey) {
-    loadModels(apiKey);
-  }
-}
-
-loadModelsEl.addEventListener("click", () => loadModels($("apiKey").value));
-
-// A key typed or pasted in gets its own models, once the field is left. While
-// it is being edited, what the line says is about the key before — so it goes.
-$("apiKey").addEventListener("input", () => showModelsStatus(""));
-$("apiKey").addEventListener("change", () => {
-  const key = $("apiKey").value.trim();
-  if (key) loadModels(key);
-});
 
 // ---------------------------------------------------------------------------
 // Profiles
@@ -1435,16 +1541,20 @@ function distinct(values) {
   return [...seen.values()];
 }
 
-// Rebuilds a picker's options, keeping `selected`. A value no profile
-// carries — renamed on the dashboard since, or the profiles not loaded yet —
-// stays as an option of its own rather than blanking, which would save as
-// nothing on the next Save.
+// Rebuilds a picker's options, keeping `selected` — or, with nothing to
+// keep, the first choice offered, so the picker always reads as something
+// real rather than a "— Select —" prompt. A value no profile carries —
+// renamed on the dashboard since, or the profiles not loaded yet — stays as
+// an option of its own rather than blanking, which would save as nothing on
+// the next Save. With no values at all, the picker is left with no options
+// and nothing selected: there is nothing real to show yet.
 function fillChoices(select, values, selected) {
-  select.replaceChildren(new Option("— Select —", ""));
+  select.replaceChildren();
   for (const value of values) select.add(new Option(value, value));
+  if (!values.length) return;
   const wanted = matchKey(selected);
   if (!wanted) {
-    select.value = "";
+    select.value = values[0];
     return;
   }
   const match = [...select.options].find((o) => o.value && matchKey(o.value) === wanted);
@@ -1499,7 +1609,8 @@ const BUILTIN_STYLES = new Map([
 // A built-in style by the name the list shows it under; an added one by its own.
 const styleLabel = (value) => BUILTIN_STYLES.get(value) ?? value;
 
-// The names of the styles a profile has added, from the last load.
+// The names of the added styles, from the last load — the same list for
+// every profile, since a style added under any one of them is shared by all.
 const ownStyles = (profileId) => profileStyleNames.get(profileId) ?? [];
 
 function el(tagName, className, text) {
@@ -1515,8 +1626,9 @@ function button(text) {
   return node;
 }
 
-// A profile's style picker: the built-in styles, then its own. A style it
-// was set to that has since been removed builds with the default, and says so.
+// A profile's style picker: the built-in styles, then every added style —
+// shared by all profiles, not just the one that added it. A style it was set
+// to that has since been removed builds with the default, and says so.
 function fillStyleOptions(select, profileId, selected) {
   select.replaceChildren();
   for (const [value, label] of BUILTIN_STYLES) select.add(new Option(label, value));
@@ -1541,92 +1653,106 @@ function fillStyleOptions(select, profileId, selected) {
 // hand it over unedited — if the rules in it ever drift from what the
 // builder actually requires (missingHoles, buildResumeHtml, the DE-1
 // template), fix it here too.
-const TEMPLATE_STYLE_PROMPT = `I'm attaching a screenshot of a resume. Recreate its visual design — layout, spacing, fonts/weights, colors, section order, dividers/rules, how headings and dates are styled — as closely as you can in one self-contained HTML file.
+const TEMPLATE_STYLE_PROMPT = `You are generating a resume TEMPLATE for a Chrome extension called Bid Bot. I'm attaching one or more images of a single resume (if there's more than one image, they're pages or sections of the SAME resume — treat them together and produce one unified template, not several).
 
-This isn't just a visual copy, though: the output has to be a TEMPLATE for a Chrome extension that builds resumes by string-replacing specific elements. It will be rejected if it doesn't follow these exact structural rules, so treat them as hard constraints, not suggestions — match the image's look, but keep this structure underneath it.
+GOAL: produce a self-contained HTML file that (a) visually matches the attached image(s) as closely as possible, and (b) exposes the exact structural hooks Bid Bot's builder needs to drop in real resume content by string-replacing elements — no templating engine, no build step, just matching ids/classes in plain HTML.
 
-REQUIRED (the extension refuses the template if any is missing):
-1. \`<p id="summary">...</p>\` — the summary/profile paragraph, wherever the image has one (or near the top if it doesn't).
+STEP 1 — READ THE IMAGE LIKE A DESIGN REVIEW. Before writing any code, state what you measured:
+- COLORS as hex values sampled from the actual pixels of THIS image: body text, heading/accent color, rule/divider color, background. Don't round to a "close enough" named color, and don't reuse a color from some other resume, a default palette, or any example in this prompt — every hex value must come from this image. Define them as CSS custom properties in \`:root\` (e.g. \`--heading: #114b5f;\`) and use \`var(--heading)\` etc. everywhere a heading/name/rule/accent appears, instead of hardcoding the hex value inline — that way the colors you listed are provably the colors actually applied.
+- SPACING in px: outer page margin, gap between sections (name → contact → summary → experience → education → …), gap between a job's heading and its bullet list, gap between one bullet and the next.
+- LINE-HEIGHT as a bare unitless ratio (never px or %): find a paragraph or bullet that wraps to 2+ lines, measure the pixel pitch between the tops of two consecutive wrapped lines, divide by that text's font-size. Do this once for the summary/paragraph text and once for bullets if they look different — these can differ even within one resume. This is ONLY about spacing between wrapped lines of the SAME block, never the gap between separate bullets or sections.
+
+STEP 2 — REQUIRED STRUCTURE (the template is rejected if any of this is missing):
+1. \`<p id="summary">...</p>\` — the summary/profile paragraph (near the top if the image has none).
 2. \`<div id="skills">...</div>\` — the skills section.
-3. At least one \`<div class="job"> ... <ul data-exp="0"> ... </ul> ... </div>\` block — the pattern the builder clones once per job, so match the image's FIRST (or most typical) job entry exactly. Fill it with realistic placeholder content matching the image's own content, since this block also doubles as the template's own preview.
+3. At least one \`<div class="job"> ... <ul data-exp="0">...</ul> ... </div>\` block, matching the image's first/most typical job entry — this block is both the pattern the builder clones per job AND the template's own preview, so fill it with realistic content drawn from the image. Inside it:
+   - one element with \`class="company"\`, one with \`class="role"\`
+   - EITHER \`class="location"\` + \`class="dates"\` as separate elements (optionally joined by \`<span class="sep">...</span>\` using the image's own separator, e.g. "|" or "•"), OR a single \`class="meta"\` element if the image combines them on one line
+   - \`<ul data-exp="0">\` with a few \`<li>\` bullets matching the image's bullet style
 
-Inside that job block, include:
-- one element with class="company", one with class="role"
-- EITHER class="location" and class="dates" as separate elements (optionally joined by \`<span class="sep">...</span>\` using whatever separator character/style the image uses, e.g. "|" or "•"), OR — if the image shows location and dates as one combined line — a single element with class="meta" instead.
-- \`<ul data-exp="0">\` holding a few \`<li>\` bullets matching the image's bullet style.
+STEP 3 — OPTIONAL STRUCTURE, include whenever the image has it (give each real placeholder content, not lorem ipsum):
+- \`<h1 class="name">\`, a \`<title>\` tag, \`class="title"\` for the headline under the name, \`<p class="contact">\` with contact items separated by \`<span class="sep">...</span>\` (links on their own line in the image go in a second \`<p class="contact links">\`)
+- repeatable \`<div class="edu-item">\` per school, each with \`class="school"\`, \`class="year"\`, and a repeatable \`class="degree"\` line for multiple degrees at one school
+- repeatable \`<div class="cert-item">\` with \`class="cert-name"\` inside, the whole block wrapped in \`class="cert-section"\` if the image shows a distinct certifications block
 
-OPTIONAL but include if the image has them (filled automatically if present, otherwise just left as placeholder, so give each real sample content):
-- \`<h1 class="name">\`, a \`<title>\` tag, class="title" for the headline under the name, and \`<p class="contact">\` with the contact items the image shows, separated by \`<span class="sep">...</span>\`. If the image puts links (LinkedIn/portfolio/GitHub) on their own separate line from the rest of the contact info, put those specifically in a second \`<p class="contact links">\`.
-- A repeatable \`<div class="edu-item">\` per school, with class="school", class="year", and a repeatable class="degree" line inside each (for multiple degrees at one school).
-- A repeatable \`<div class="cert-item">\` (wrap the whole section in something with class="cert-section" if the image has a distinct certifications block), with class="cert-name" inside each one.
+STEP 4 — LIVE PREVIEW, so the template can be opened directly in a browser and show itself filled in, not blank:
+- \`<script src="./data.js"></script>\` near the top of \`<head>\`
+- a \`<script type="module">\` at the end of \`<body>\` that converts the Bid Bot resume-data shape (below) into render-ready arrays with this EXACT \`toArrays\` function, copied verbatim:
+  \`\`\`js
+  function toArrays(d) {
+    if (!d || typeof d.SUMMARY === "string") return d;
+    const r = d.resume || d;
+    const c = d.contact || {};
+    return {
+      CONTACT: [d.name || "", d.title || "", ...[c.location, c.phone, c.email, c.linkedin || c.website].filter(Boolean)],
+      SUMMARY: r.summary || "",
+      SKILLS: r.skills || [],
+      EXPERIENCE: (r.experience || []).map((e) => [e.company, e.position || e.title || e.role, e.location, e.duration || e.dates, ...(e.content || e.bullets || [])]),
+      CERTIFICATIONS: (r.certifications || d.certifications || []).map((c2) => (typeof c2 === "string" ? c2 : c2?.name || "")),
+      EDUCATION: (r.education || []).map((e) => [e.school, [[e.degree, e.field]], e.year || e.duration])
+    };
+  }
+  \`\`\`
+- then, in that same script, call \`const data = toArrays(resume)\` — reading the BARE identifier \`resume\` that \`data.js\`'s own top-level \`const resume = {...}\` declares. Never \`window.resume\`: a top-level \`const\`/\`let\` in a classic script (\`data.js\` has no \`type="module"\`) never becomes a property of \`window\` — only \`var\`/\`function\` do — so \`window.resume\` is always \`undefined\` and silently leaves every hole unfilled, exactly as if the script never ran at all. This is not a style choice: it's exactly how Bid Bot's own reference template (Sisu_DE_1) reads it — \`const data = toArrays(resume)\` — copy that line verbatim, variable name included.
+  - \`#summary\` ← \`data.SUMMARY\`
+  - \`#skills\` ← one \`<p>\` per line in \`data.SKILLS\`, splitting on the first \`:\` into a \`.label\` span, a \`.colon\` span, and the rest as text
+  - \`h1.name\` / \`.title\` / \`.contact\` ← \`data.CONTACT\` as \`[name, title, ...items]\`, items joined with \`.sep\` spans, any \`https://\` item rendered as an \`<a>\` (LinkedIn links shown as the text "LinkedIn")
+  - the first \`.job\` is the pattern: clone it once per \`data.EXPERIENCE\` entry \`[company, role, location, dates, ...bullets]\`, fill \`.company\`/\`.role\`/\`.location\`/\`.dates\` (or \`.meta\`), set the clone's \`<ul>\` \`data-exp\` to its index, fill \`<li>\`s from the bullets, then remove the original pattern node(s)
+  - the same clone-fill-remove pattern for \`.edu-item\` from \`data.EDUCATION\` (\`[school, [[degree, field], ...], year]\`) and \`.cert-item\` from \`data.CERTIFICATIONS\` (plain strings); remove \`.cert-section\` entirely if there are none
+- this script is for LOCAL PREVIEW ONLY: Bid Bot strips every \`<script>\` when it actually builds a resume and fills the page by string-replacing elements by id/class directly, never by running this JS. So the ids/classes above must be correct and complete on their own, whether or not the script ever runs.
 
-Go through the visual match like a design review, measuring, not guessing:
+STEP 5 — ALSO PRODUCE a separate \`data.js\` file, realistic sample content matching the image, in exactly the JSON shape Bid Bot asks its resume-writing model to answer in:
+  \`\`\`js
+  const resume = {
+    name: "Name",
+    title: "Headline title",
+    contact: { email: "email", phone: "phone", linkedin: "https://linkedin.com/in/...", location: "City, ST ZIP" },
+    resume: {
+      summary: "...",
+      skills: ["Label: item, item, item"],
+      experience: [
+        { company: "Company", position: "Role", location: "Location", duration: "Start - End", content: ["bullet", "bullet"] }
+      ],
+      education: [{ degree: "Degree", field: "Field", school: "School", year: "Year" }],
+      certifications: []
+    },
+    cover_letter: "...",
+    ATS_score: "87"
+  };
+  \`\`\`
+  Previewing the template against this file through \`toArrays\` is what proves the template actually works against Bid Bot's real data, not a hand-shaped stand-in.
 
-1. COLORS — look at the actual pixels in the image. Pick out the exact text color, heading color, any accent/rule color, and background, as hex values. Don't guess a "close enough" color (e.g. a generic navy when the image uses a specific teal/slate) — sample it as precisely as you can.
+STEP 6 — PAGE DIMENSIONS MUST MATCH BID BOT'S Sisu_DE_1 TEMPLATE EXACTLY. Bid Bot's PDF builder adds its own fixed 15mm margin on every side automatically and reads \`@media print\` rules, overriding anything else on that element — so this is a DIMENSION/LAYOUT rule only, it does not fix any color:
+- never put page-margin spacing in a CSS \`margin\` on \`body\`; only \`padding\` is read for on-screen margin. A centering \`margin: 0 auto\` on \`body\` is fine, a margin standing in for the page margin itself is not.
+- do not style \`html\` at all — no background, no box-shadow, nothing.
+- \`body\` must carry this exact shape, character for character, down to every number and keyword — ONLY \`var(--body)\` may point at a different custom-property name, and that custom property must still resolve to the text color YOU sampled from the image in STEP 1, never to DE-1's own color:
+  \`\`\`css
+  body {
+    margin: 0 auto;
+    padding: 32px 40px 48px;
+    max-width: 8.5in;
+    font-family: "Segoe UI", Calibri, "Helvetica Neue", Arial, sans-serif;
+    font-size: 13.5px;
+    line-height: 1.45;
+    color: var(--body);
+    background: #fff;
+  }
+  @media print { body { padding: 0; font-size: 11pt; } }
+  \`\`\`
+- no \`box-shadow\`, no \`min-height\`, no fixed \`width\`, no \`-webkit-font-smoothing\`, no other \`font-family\` — the paper-like framing (shadow, gray backdrop) is drawn by Bid Bot's own preview panel around every template, so the template itself must not try to reproduce it.
+- EVERYTHING ELSE IS COLOR, NOT DIMENSION, AND MUST MATCH THE IMAGE: every hex value from STEP 1 — body text, headings, rules/dividers, accents — stays free to match the image and must actually differ from DE-1's teal palette unless the image itself happens to be teal. Only the \`margin\`/\`padding\`/\`max-width\`/\`font-size\`/\`line-height\`/\`background\` numbers and keywords above, and the \`html\` element, are locked to this shared baseline — nothing about color is.
 
-2. SPACING — measure, relative to the page: the margin around the whole page, the gap between sections (name → contact → summary → experience → education, etc.), the gap between a job's heading and its bullets, and the gap between bullets themselves.
+HARD RULES, even where they mean deviating slightly from the image:
+- the layout can never depend on JS running at build time — Bid Bot strips every \`<script>\` before use; script is only for the local-preview helper above.
+- one self-contained HTML file: inline \`<style>\` only, no external fonts or assets to host separately — use the closest system/web-safe font to the image.
+- every id/class named above must appear verbatim; Bid Bot matches on these exact strings, not on meaning.
 
-3. LINE SPACING — measure this precisely, don't eyeball it:
-   - Find a bullet or paragraph in the image that wraps onto at least two lines. Measure the pixel distance from the top of the text on the first wrapped line to the top of the text on the second wrapped line (baseline to baseline, or cap-height to cap-height — pick one and be consistent).
-   - Divide that distance by the font size you sampled for that same text. That ratio IS the line-height — state it explicitly before writing any code (e.g. "bullets: ~15px line pitch at 9.8pt font ≈ 1.42 unitless ratio").
-   - Do this separately for each block of wrapping text that looks visually different in the image (summary paragraph vs. bullets vs. any dense multi-line block) — they are not always the same ratio, even within one resume.
-   - This is strictly about spacing BETWEEN WRAPPED LINES OF THE SAME bullet/paragraph — never confuse it with the gap between one bullet and the next, or between a bullet list and the heading above/below it; those are margins from item 2.
-   - Write the result as a bare unitless number (e.g. \`1.45\`), never a px or % value — this project's PDF builder only reliably reads the unitless form.
+OUTPUT, in this order:
+1. A short list of what you measured and picked — colors as hex, line-height ratios with the math, margin/gap values — so I can catch a misread before the code.
+2. The complete HTML template file.
+3. The complete data.js file.
 
-4. LIVE PREVIEW — the template also needs to be able to render itself when opened directly in a browser, so I can actually see it filled in rather than a blank/placeholder page. Add:
-   - \`<script src="./data.js"></script>\` near the top.
-   - A \`<script type="module">\` at the end of the body that reads the global \`resume\` object \`data.js\` defines and fills the page from it:
-     - \`#summary\` ← \`resume.SUMMARY\`
-     - \`#skills\` ← one \`<p>\` per \`resume.SKILLS\` line, splitting on the first \`:\` into a \`.label\` span + \`.colon\` span + the rest
-     - \`h1.name\` / \`.title\` / \`.contact\` ← \`resume.CONTACT\` as \`[name, title, ...contactItems]\`, each extra item joined with a \`.sep\` span between them, any \`https://\` item turned into an \`<a>\` (LinkedIn links shown as the text "LinkedIn")
-     - the FIRST \`.job\` block is the pattern: clone it once per \`resume.EXPERIENCE\` entry (\`[company, role, location, dates, ...bullets]\`), fill \`.company\`/\`.role\`/\`.location\`/\`.dates\` (or \`.meta\`), set \`data-exp\` on its \`<ul>\` to the entry's index, fill \`<li>\`s from the bullets, then remove the original pattern block(s)
-     - same clone-fill-remove pattern for \`.edu-item\` from \`resume.EDUCATION\` (\`[school, [[degree, field], ...], year]\`) and \`.cert-item\` from \`resume.CERTIFICATIONS\` (plain strings) — if there are no certifications, remove \`.cert-section\` entirely instead
-   - Also give me a separate \`data.js\` file with realistic sample content matching what's actually in the screenshot, in exactly this shape:
-     \`\`\`
-     const resume = {
-       CONTACT: ["Name", "Title", "location", "phone", "email", "https://linkedin.com/in/..."],
-       SUMMARY: "...",
-       SKILLS: ["Label: item, item, item"],
-       EXPERIENCE: [["Company", "Role", "Location", "Dates", "bullet", "bullet"]],
-       CERTIFICATIONS: [],
-       EDUCATION: [["School", [["Degree", "Field"]], "Year"]]
-     };
-     \`\`\`
-   This script is for LOCAL PREVIEW ONLY — when this template is actually used, every \`<script>\` in it is stripped and the same content gets baked in by directly string-replacing the elements by their id/class, not by running this JS. So the structural ids/classes themselves must be correct and complete on their own, with or without the script running.
-
-5. PAGE MARGINS (PDF vs. browser preview) — this project's PDF builder adds its own fixed 15mm margin on every side of the page automatically, and reads \`@media print\` rules, overriding the normal ones for the same element. So:
-   - \`body\`'s plain \`padding\` controls how it looks when opened directly in a browser (for live preview) — keep whatever padding matches the image there.
-   - Never put page-margin spacing in a CSS \`margin\` on \`body\` — only \`padding\` is read for this. A \`margin\` on \`body\` is fine ONLY if it's purely for centering the page in a browser (e.g. \`margin: 0 auto;\`), never as a stand-in for the page margin itself.
-
-6. BODY & HTML — this project's other templates (Sisu_DE_1 above all) use one exact, unstyled \`html\`/\`body\` baseline, and it must be copied verbatim here, not reinvented or sampled from the image:
-   - Do not style \`html\` at all — no background, no box-shadow, nothing.
-   - \`body\` gets exactly this, character for character, with only the \`color\` value's variable name possibly differing to match this template's own theme variable names:
-     \`\`\`css
-     body {
-       margin: 0 auto;
-       padding: 32px 40px 48px;
-       max-width: 8.5in;
-       font-family: "Segoe UI", Calibri, "Helvetica Neue", Arial, sans-serif;
-       font-size: 13.5px;
-       line-height: 1.45;
-       color: var(--body);
-       background: #fff;
-     }
-     \`\`\`
-   - No \`box-shadow\`, no \`min-height\`, no fixed \`width\`, no \`-webkit-font-smoothing\`, no \`font-family\` other than the one above — the page's own paper-like look (the shadow framing it, the gray page background behind it) is already drawn by this project's own Preview panel around every template; the template's own \`body\`/\`html\` must not try to reproduce it.
-   - \`@media print { body { padding: 0; font-size: 11pt; } }\` stays exactly this, matching DE-1's own print rule — nothing more under it.
-   - Everything else — colors, fonts inside the content, headings, spacing between sections, the specific layout (centered vs. left-aligned, etc.) — stays free to match the image. Only \`html\`/\`body\` themselves are locked to this exact shared baseline.
-
-HARD RULES — do not break these even if it means deviating slightly from the image:
-- Any \`<script>\` is stripped when the extension builds a real resume, so the layout can never depend on JS running at build time. A script is only allowed as the self-contained live-preview helper above — never for anything structural or visual.
-- One self-contained HTML file: inline/embedded \`<style>\`, no external fonts or assets I'd have to host separately. Use system/web-safe fonts closest to what's in the image.
-- Every class/id name above must appear verbatim — the extension matches on these exact strings, not on meaning.
-
-Give me:
-- A short list of what you measured and picked (colors as hex, the line-height ratios with your math, the margin/gap values) before the code, so I can tell you if something's misread.
-- The corrected, complete HTML file, plus the data.js file.
-
-Output just those two files.`;
+Output nothing else.`;
 
 // Its resume style is its own as well: picked from the built-in styles and
 // the ones added under this card, which no other profile is offered. The
@@ -1700,6 +1826,22 @@ function profileCard(profile, open) {
   const style = el("select");
   style.id = idFor("style");
   fillStyleOptions(style, profile.id, values.resumeStyle);
+  const refreshStyles = el("button", "icon-btn style-refresh");
+  refreshStyles.type = "button";
+  refreshStyles.title = "Refresh resume style list";
+  refreshStyles.setAttribute("aria-label", "Refresh resume style list");
+  refreshStyles.innerHTML = `<svg viewBox="0 0 24 24" width="16" height="16" aria-hidden="true" focusable="false"
+       fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+    <path d="M21 12a9 9 0 1 1-2.64-6.36L21 8"/>
+    <path d="M21 3v5h-5"/>
+  </svg>`;
+  const styleSelectRow = el("div", "controls style-select-row");
+  styleSelectRow.append(style, refreshStyles);
+  refreshStyles.addEventListener("click", async () => {
+    refreshStyles.disabled = true;
+    await loadProfiles();
+    showStatus("Resume style list refreshed.", "saved");
+  });
   const preview = button("Preview");
   const copy = button("Copy to editor");
   const remove = button("Remove style");
@@ -1780,8 +1922,8 @@ function profileCard(profile, open) {
     }
   });
 
-  // Said on the button before it is pressed, not after: a name this profile
-  // has already added replaces that style.
+  // Said on the button before it is pressed, not after: a name already
+  // added, by this profile or another, replaces that style.
   const syncAdd = () => (add.textContent = ownStyles(profile.id).includes(name.value.trim()) ? "Update style" : "Add new");
   syncAdd();
 
@@ -1895,7 +2037,10 @@ function profileCard(profile, open) {
     }
 
     editor.kept = html.value;
-    profileStyleNames.set(profile.id, reply.styles.map((s) => s.name));
+    // Shared by every profile, so every profile's cached list gets the
+    // same update, not just this card's.
+    const names = reply.styles.map((s) => s.name);
+    for (const p of profiles) profileStyleNames.set(p.id, names);
     fillStyleOptions(style, profile.id, reply.name);
     syncRemove();
     syncAdd();
@@ -1937,7 +2082,7 @@ function profileCard(profile, open) {
     summaryLabel,
     summaryText,
     styleSelectLabel,
-    style,
+    styleSelectRow,
     actions,
     adder,
     status
@@ -1948,7 +2093,7 @@ function profileCard(profile, open) {
 async function loadProfiles() {
   reloadProfilesEl.disabled = true;
   showProfilesStatus("Loading profiles…");
-  const reply = await send({ type: "GET_PROFILES" });
+  const reply = await sendWithRetry({ type: "GET_PROFILES" });
   reloadProfilesEl.disabled = false;
 
   if (!reply.ok) {
@@ -1981,53 +2126,6 @@ roleEl.addEventListener("change", () => {
   syncProfileButtons();
 });
 reloadProfilesEl.addEventListener("click", loadProfiles);
-
-// ---------------------------------------------------------------------------
-// Test connection
-//
-// Uses whatever is currently typed in API key and Model, not the saved
-// profile — the point is to check a key or model before committing to Save,
-// the same as trying it out. The worker sends one fixed prompt to OpenAI and
-// hands back the reply verbatim, so what is shown is exactly what came back,
-// not this panel's interpretation of it.
-// ---------------------------------------------------------------------------
-
-const testConnectionEl = $("testConnection");
-const testStatusEl = $("testStatus");
-
-function showTestStatus(text, kind = "") {
-  testStatusEl.hidden = !text;
-  testStatusEl.className = `hint ${kind}`.trim();
-  testStatusEl.textContent = text;
-}
-
-testConnectionEl.addEventListener("click", async () => {
-  const apiKey = $("apiKey").value.trim();
-  const model = modelEl.value === CUSTOM_MODEL ? modelCustomEl.value.trim() : modelEl.value;
-
-  if (!apiKey) {
-    showTestStatus("Enter an API key first.", "warn");
-    return;
-  }
-  if (!model) {
-    showTestStatus("Enter a model id, or pick one from the list.", "warn");
-    return;
-  }
-
-  testConnectionEl.disabled = true;
-  showTestStatus("Testing…");
-
-  const reply = await send({ type: "TEST_CONNECTION", apiKey, model });
-
-  testConnectionEl.disabled = false;
-
-  if (!reply.ok) {
-    showTestStatus(`Failed: ${reply.error}`, "warn");
-    return;
-  }
-
-  showTestStatus(`Received: "${reply.reply}"`, "saved");
-});
 
 // ---------------------------------------------------------------------------
 // Style preview
@@ -2108,32 +2206,28 @@ $("stylePreviewOpen").addEventListener("click", () => {
 
 $("stylePreviewClose").addEventListener("click", closePreview);
 
-// Typing, picking a model, or switching to Custom… all re-evaluate. The
-// profile cards re-evaluate on their own edits.
-$("apiKey").addEventListener("input", syncProfileButtons);
-modelCustomEl.addEventListener("input", syncProfileButtons);
-modelEl.addEventListener("change", () => {
-  modelCustomEl.hidden = modelEl.value !== CUSTOM_MODEL;
-  if (!modelCustomEl.hidden) modelCustomEl.focus();
-  syncProfileButtons();
-});
-
 // The settings to this extension's storage, then each edited profile to its
 // own dashboard tab. A profile that fails to save keeps its edits, so the
 // next Save tries it again.
 saveProfileEl.addEventListener("click", async () => {
-  const patch = readForm();
-
   saveProfileEl.disabled = true;
-  const reply = await send({ type: "SET_SETTINGS", patch });
 
-  if (!reply.ok) {
-    profileStatusEl.className = "hint warn";
-    profileStatusEl.textContent = `Could not save: ${reply.error}`;
-    saveProfileEl.disabled = false;
-    return;
+  // Settings never loaded (a GET_SETTINGS hiccup) -- the country/role
+  // pickers never got filled, so readForm() would send blank values and
+  // wipe out whatever is already stored. Nothing here changed them anyway
+  // (isDirty() only reaches the country/role branch once savedSettings is
+  // set), so there is nothing of theirs to save -- only the profile drafts.
+  if (savedSettings) {
+    const patch = readForm();
+    const reply = await send({ type: "SET_SETTINGS", patch });
+    if (!reply.ok) {
+      profileStatusEl.className = "hint warn";
+      profileStatusEl.textContent = `Could not save: ${reply.error}`;
+      saveProfileEl.disabled = false;
+      return;
+    }
+    savedSettings = reply.settings;
   }
-  savedSettings = reply.settings;
 
   const failed = [];
   for (const [id, draft] of [...profileDrafts]) {
@@ -2151,7 +2245,7 @@ saveProfileEl.addEventListener("click", async () => {
     profileDrafts.delete(id);
   }
 
-  renderChoices(savedSettings.country, savedSettings.role); // echo back what was stored — the cards with it
+  if (savedSettings) renderChoices(savedSettings.country, savedSettings.role); // echo back what was stored — the cards with it
   syncProfileButtons();
 
   if (failed.length) {
@@ -2159,7 +2253,6 @@ saveProfileEl.addEventListener("click", async () => {
     profileStatusEl.textContent = `Saved, except ${failed.join("; ")} — press Save to try again.`;
     return;
   }
-  showKeyState(savedSettings.apiKey);
   showUserPanel(false);
 });
 
@@ -2167,47 +2260,6 @@ revertProfileEl.addEventListener("click", () => {
   profileDrafts.clear();
   if (savedSettings) renderChoices(savedSettings.country, savedSettings.role);
   syncProfileButtons();
-});
-
-// ---------------------------------------------------------------------------
-// ChatGPT Settings
-//
-// The API key and model, in a panel of their own beneath the GPT button. The
-// button opens and closes it, always on what is saved; Save stores them and
-// closes it.
-// ---------------------------------------------------------------------------
-
-const gptPanelEl = $("gptPanel");
-const openChatgptEl = $("openChatgpt");
-const gptStatusEl = $("gptStatus");
-
-function showGptStatus(text) {
-  gptStatusEl.hidden = !text;
-  gptStatusEl.className = "hint warn";
-  gptStatusEl.textContent = text || "";
-}
-
-function showGptPanel(open) {
-  gptPanelEl.hidden = !open;
-  openChatgptEl.setAttribute("aria-expanded", String(open));
-  showGptStatus("");
-  if (open) { // one panel at a time
-    showUserPanel(false);
-    showSearchPanel(false);
-  }
-  if (open && savedSettings) fillGptForm(savedSettings);
-}
-
-openChatgptEl.addEventListener("click", () => showGptPanel(gptPanelEl.hidden));
-
-$("gptSave").addEventListener("click", async () => {
-  const patch = readGptForm();
-  if (modelEl.value === CUSTOM_MODEL && !patch.model) return showGptStatus("Enter a model id, or pick one from the list.");
-  const reply = await send({ type: "SET_SETTINGS", patch });
-  if (!reply.ok) return showGptStatus(`Could not save: ${reply.error}`);
-  savedSettings = reply.settings;
-  syncProfileButtons();
-  showGptPanel(false);
 });
 
 // ---------------------------------------------------------------------------
@@ -2436,7 +2488,7 @@ function syncRbProfileNote() {
 
 async function loadRbProfiles() {
   if (!RB_SEND_AS) return;
-  const reply = await send({ type: "GET_PROFILES" });
+  const reply = await sendWithRetry({ type: "GET_PROFILES" });
   if (!reply.ok) {
     rbProfileEl.replaceChildren(new Option("Profiles not loaded", ""));
     $("rbProfileNote").textContent = "";
@@ -2450,10 +2502,13 @@ async function loadRbProfiles() {
     // not remembered
   }
   rbProfileEl.replaceChildren(
-    new Option("Pick a profile…", ""),
     ...rbProfiles.map((p) => new Option(p.sheet?.applicant ? `${p.name} · ${p.sheet.applicant}` : p.name, String(p.id)))
   );
-  if (rbProfiles.some((p) => String(p.id) === saved)) rbProfileEl.value = saved;
+  // The one remembered from last time, or — with nothing to remember, or it
+  // no longer being one of the profiles on offer — the first one, so the
+  // picker never sits on an empty "pick one" prompt when there is something
+  // real to show.
+  rbProfileEl.value = rbProfiles.some((p) => String(p.id) === saved) ? saved : rbProfiles[0] ? String(rbProfiles[0].id) : "";
   syncRbProfileNote();
 }
 
@@ -2564,16 +2619,18 @@ const userPanelEl = $("userPanel");
 const openUserSettingsEl = $("openUserSettings");
 
 function showUserPanel(open) {
-  userPanelEl.hidden = !open;
   openUserSettingsEl.setAttribute("aria-expanded", String(open));
-  if (!open) return;
-  showGptPanel(false); // one panel at a time
+  if (!open) {
+    setPanelVisible(userPanelEl, open);
+    return;
+  }
   showSearchPanel(false);
   // Fresh each time, so a profile just added or changed on the dashboard is
   // listed as it is now — and folded, so the list reads as a list of names.
   openCards.clear();
   for (const card of profileListEl.querySelectorAll("details.profile-card")) card.open = false;
   loadProfiles();
+  setPanelVisible(userPanelEl, open);
 }
 
 openUserSettingsEl.addEventListener("click", () => showUserPanel(userPanelEl.hidden));

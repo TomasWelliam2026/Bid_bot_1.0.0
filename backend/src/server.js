@@ -1,18 +1,35 @@
 import fs from 'node:fs';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import cors from 'cors';
 import express from 'express';
 import { config, corsOrigins } from './config.js';
-import { Store } from './db.js';
+import { Store } from './store.js';
 import { excerpt } from './html.js';
 import { resumeHtml } from './resumeTemplate.js';
 import { FILED_KINDS, removeFiles, storeSubmission } from './storage.js';
+import { createExtLinkServer } from './ext-link-server.js';
+import { generateContent, testDirectConnection } from './ai.js';
 
-const store = new Store(config.dbFile);
+const store = new Store(config.storeDir);
 
 const app = express();
 app.use(cors({ origin: corsOrigins }));
 app.use(express.json({ limit: config.bodyLimit }));
+
+// Health check stays open (nothing sensitive in it) so a tunnel or load
+// balancer can probe this server without the key. Everything else requires
+// `x-api-key` once config.apiKey is set -- see config.js.
+app.use((req, res, next) => {
+  if (!config.apiKey || req.path === '/api/health') return next();
+  // EventSource (used by /api/stream) cannot set a header, so it is allowed
+  // to pass the key on the URL instead.
+  const key = req.get('x-api-key') || req.query.api_key;
+  if (key !== config.apiKey) {
+    return res.status(401).json({ ok: false, error: 'missing or invalid x-api-key' });
+  }
+  next();
+});
 
 /* --- live updates ----------------------------------------------------------
    Server-Sent Events: the table is append-mostly and the browser reconnects on
@@ -125,6 +142,10 @@ app.post('/save-data', async (req, res) => {
   const company = String(body.company || '').trim();
   const jobTitle = String(body.job_title || '').trim();
   const jobUrl = String(body.job_url || '').trim();
+  // How well the model scored this resume against the job — the extension's
+  // own name for it; kept as the sender sent it (a bare number as a string),
+  // not parsed, since it is only ever displayed, never computed with.
+  const atsScore = String(body.ats_score ?? '').trim() || null;
   const documents = {
     job_des: body.job_des || '',
     // `coverletter` is what the sender calls it; `cover` is the older name for the
@@ -181,6 +202,7 @@ app.post('/save-data', async (req, res) => {
     mode,
     createdAt: date ? date.toISOString() : undefined,
     sent,
+    atsScore,
   });
 
   if (!auto) {
@@ -520,6 +542,147 @@ app.patch('/api/sheet-settings', (req, res) => {
   res.json({ ok: true, sheetSettings });
 });
 
+/* --- AI settings + extension pairing ---------------------------------------
+   The ChatGPT API key, model and method (direct API vs. the user's own chat
+   tab) are registered here, by the bot app -- never sent by, or to, the
+   extension. The extension only ever gets back finished resume/cover text
+   (see GENERATE_CONTENT below). All of this sits behind the same `x-api-key`
+   check as the rest of the API: whoever can call `/api/admin/*` is already
+   trusted as an administrator of this server. */
+
+const AI_SETTINGS_FIELDS = ['apiKey', 'model', 'aiMethod'];
+
+const getAiSettings = () => ({
+  apiKey: store.getSetting('ai_api_key', ''),
+  model: store.getSetting('ai_model', 'gpt-4o-mini'),
+  aiMethod: store.getSetting('ai_method', 'api'), // 'api' | 'auto' (the user's own chat tab)
+});
+
+app.get('/api/admin/ai-settings', (_req, res) => {
+  const settings = getAiSettings();
+  // The key itself is never read back once set -- only whether one is set --
+  // so a dashboard loading this can't leak it to whoever is looking at the
+  // screen.
+  res.json({ ok: true, settings: { ...settings, apiKey: undefined, apiKeySet: Boolean(settings.apiKey) } });
+});
+
+// The one place the real key does come back — behind the same x-api-key
+// middleware as every other admin route, so this is no less protected than
+// ai-settings itself; it just exists so the desktop app's own "Show" button
+// has something real to reveal, instead of the key being unrecoverable once
+// typed (see desktop-app/src/preload.js's fillAiPanel).
+app.get('/api/admin/ai-settings/reveal', (_req, res) => {
+  res.json({ ok: true, apiKey: getAiSettings().apiKey });
+});
+
+app.patch('/api/admin/ai-settings', async (req, res) => {
+  const body = req.body || {};
+  for (const key of AI_SETTINGS_FIELDS) {
+    if (key in body) store.setSetting(`ai_${key === 'apiKey' ? 'api_key' : key === 'aiMethod' ? 'method' : key}`, body[key]);
+  }
+  res.json({ ok: true, settings: { ...getAiSettings(), apiKey: undefined, apiKeySet: Boolean(getAiSettings().apiKey) } });
+});
+
+app.post('/api/admin/ai-settings/test', async (req, res) => {
+  const body = req.body || {};
+  const settings = { ...getAiSettings(), ...body };
+  try {
+    await testDirectConnection(settings);
+    res.json({ ok: true });
+  } catch (error) {
+    res.status(502).json({ ok: false, error: error.message });
+  }
+});
+
+/** The shared secret every extension install must present in its `hello`
+ *  (see ext-link-server.js). Minted on first request if nothing is set yet
+ *  -- EXT_CONNECTOR_TOKEN in the environment, if given, always wins and is
+ *  never overwritten here. */
+function extConnectorToken() {
+  if (config.extConnectorToken) return config.extConnectorToken;
+  let token = store.getSetting('ext_connector_token', '');
+  if (!token) {
+    token = crypto.randomBytes(18).toString('base64url');
+    store.setSetting('ext_connector_token', token);
+  }
+  return token;
+}
+
+app.get('/api/admin/ext-token', (_req, res) => res.json({ ok: true, token: extConnectorToken() }));
+
+app.post('/api/admin/ext-token/rotate', (_req, res) => {
+  if (config.extConnectorToken) {
+    return res.status(409).json({ ok: false, error: 'EXT_CONNECTOR_TOKEN is pinned in the environment -- change it there' });
+  }
+  const token = crypto.randomBytes(18).toString('base64url');
+  store.setSetting('ext_connector_token', token);
+  res.json({ ok: true, token });
+});
+
+/** Who's online right now -- "continuously monitor the connection status of
+ *  two or more extensions" falls straight out of the roster ext-link-server
+ *  already keeps. */
+app.get('/api/admin/extensions', (_req, res) => res.json({ ok: true, extensions: extLink.rosterEntries() }));
+
+// server-ext-link.js's own header comment flagged this as a known gap: the
+// bot app's control endpoint above is request/reply only, so an extension's
+// own spontaneous chrome.runtime.sendMessage broadcasts (job-capture
+// progress, GEN_PROGRESS, MANUAL_RESULT -- see background.js's broadcast())
+// never reached a bot app driving that profile through the server relay,
+// only a real browser's own side panel in the same process. background.js's
+// broadcast() now also sends these over the same websocket as everything
+// else here (as a plain { type: 'broadcast', payload } message), which lands
+// in the generic extLink.on('message', ...) handler below like any other;
+// buffered per installId (bounded, oldest dropped) so the bot app's own
+// polling (desktop-app/src/server-ext-link.js's _poll) can pick up
+// everything it missed between polls, not just the latest one.
+const EXT_BROADCAST_LIMIT = 300;
+const extBroadcasts = new Map(); // installId -> { seq, items: [{ seq, payload }] }
+
+function queueExtBroadcast(installId, payload) {
+  let buf = extBroadcasts.get(installId);
+  if (!buf) {
+    buf = { seq: 0, items: [] };
+    extBroadcasts.set(installId, buf);
+  }
+  buf.seq += 1;
+  buf.items.push({ seq: buf.seq, payload });
+  if (buf.items.length > EXT_BROADCAST_LIMIT) buf.items.shift();
+}
+
+app.get('/api/admin/extensions/:installId/broadcasts', (req, res) => {
+  const buf = extBroadcasts.get(req.params.installId);
+  const since = Number(req.query.since) || 0;
+  res.json({ ok: true, items: buf ? buf.items.filter((i) => i.seq > since) : [], seq: buf?.seq || since });
+});
+
+/**
+ * Lets the bot app drive a paired extension install through this server,
+ * instead of only over its own local socket (desktop-app/src/ext-server.js,
+ * loopback-only). `message` is the same raw shape ExtLink#fromPanel sends
+ * locally (e.g. `{ type: "START", ... }`, `{ type: "CATCH_JOB" }`) --
+ * forwarded to the install verbatim as an extRequest, which server-link.js
+ * dispatches straight into background.js's own onMessage switch (the exact
+ * case CHATGPT_TAB_RUN/GENERATE_CONTENT already exercise), and the
+ * extension's answer comes back as `value`. This is what makes the bot app
+ * able to control an extension it has no direct network path to (a
+ * different machine, behind NAT) -- anything reachable through this
+ * server's own /ext roster.
+ */
+app.post('/api/admin/extensions/:installId/control', async (req, res) => {
+  const { installId } = req.params;
+  const message = req.body?.message;
+  if (!message || typeof message !== 'object') {
+    return res.status(400).json({ ok: false, error: 'message (an object) is required' });
+  }
+  try {
+    const value = await makeExtRequest(installId, message, { timeoutMs: Number(req.body?.timeoutMs) || 120000 });
+    res.json({ ok: true, value });
+  } catch (error) {
+    res.status(502).json({ ok: false, error: error.message });
+  }
+});
+
 /* --- deleting ---------------------------------------------------------------
    Two scopes -- one record, or the whole log -- and each can take the stored
    PDFs with it or leave them on disk. Deleting files is opt-in per request
@@ -644,24 +807,95 @@ const server = app.listen(config.port, config.host, () => {
       console.log(`[server] on the network http://${address}:${config.port}`);
     }
   }
-  console.log(`[store]  ${config.dataRoot}`);
-  console.log(`[db]     ${config.dbFile}`);
+  console.log(`[files]  ${config.dataRoot}`);
+  console.log(`[store]  ${config.storeDir}`);
   console.log(`[users]  ${store.listUsers().length} tab(s)`);
+  console.log(`[ext]    connector token: ${extConnectorToken()}`);
 });
 
-// The usual way this fails is a second copy started while the first still
-// runs -- say that, rather than an unhandled-error stack trace.
-server.on('error', (error) => {
-  if (error.code === 'EADDRINUSE') {
-    console.error(`[server] port ${config.port} is already in use on ${config.host}.`);
-    console.error(`[server] The backend is probably already running in another window -- check`);
-    console.error(`[server] http://localhost:${config.port}/api/health, or close that window and start again.`);
-  } else {
-    console.error(`[server] could not start: ${error.message}`);
+/* --- extension pairing + server-owned AI generation ------------------------
+   See .claude/skills/extension-bridge-protocol and ai-profile-data-pipeline.
+   One WebSocket endpoint (wss://<host>/ext in production, behind a reverse
+   proxy) that any number of paired extension installs stay connected to;
+   each GENERATE_CONTENT request is answered here, with the API key and
+   profile data this process already owns -- the extension never sees either. */
+
+const extLink = createExtLinkServer(server, { getToken: extConnectorToken, log: console.log });
+
+// server -> extension requests (the "use my own chat tab" method's one real
+// browser step) -- mirrors the extension -> server appRequest shape, just
+// the other direction. Keyed by reqId, same pattern as every other
+// request/response helper in this codebase's sibling project.
+let extReqCounter = 0;
+const pendingExtRequests = new Map(); // reqId -> { resolve, timer }
+
+extLink.on('message', (installId, msg) => {
+  if (msg?.type === 'broadcast') {
+    queueExtBroadcast(installId, msg.payload);
+    return;
   }
-  store.close();
-  process.exit(1);
+  if (msg?.type === 'extReply' && typeof msg.reqId === 'string') {
+    const pending = pendingExtRequests.get(msg.reqId);
+    if (!pending) return;
+    pendingExtRequests.delete(msg.reqId);
+    clearTimeout(pending.timer);
+    pending.resolve(msg.value);
+    return;
+  }
+
+  if (msg?.type === 'appRequest' && typeof msg.reqId === 'string') {
+    handleAppRequest(installId, msg.payload || {})
+      .then((value) => extLink.send(installId, { type: 'appReply', reqId: msg.reqId, value }))
+      .catch((error) => extLink.send(installId, { type: 'appReply', reqId: msg.reqId, value: { ok: false, error: error.message } }));
+  }
 });
+
+async function makeExtRequest(installId, payload, { timeoutMs = 120000 } = {}) {
+  // A plain isConnected() check failed this instantly over a gap the
+  // extension's own MV3 service worker closes on its own a moment later
+  // (see ext-link-server.js's whenConnected) -- waiting out that same grace
+  // window here means a request made right as the worker restarts rides
+  // through instead of failing outright.
+  const connected = await extLink.whenConnected(installId);
+  if (!connected) throw new Error('that extension is not connected');
+  const reqId = `s${Date.now().toString(36)}${++extReqCounter}`;
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      pendingExtRequests.delete(reqId);
+      reject(new Error('timed out waiting for the extension'));
+    }, timeoutMs);
+    pendingExtRequests.set(reqId, { resolve, timer });
+    extLink.send(installId, { type: 'extRequest', reqId, payload });
+  });
+}
+
+/** `payload.type === 'GENERATE_CONTENT'`: `{ profileName, descriptionText }`
+ *  in, `{ ok: true, text, model }` or `{ ok: false, error }` out -- `text` is
+ *  the model's raw reply (the same structured-JSON-in-text format the
+ *  extension's own parseModelAnswer always expected); everything about which
+ *  profile/prompt/key/method applies is resolved here, server-side, never by
+ *  the extension. */
+async function handleAppRequest(installId, payload) {
+  if (payload.type !== 'GENERATE_CONTENT') return { ok: false, error: `unknown appRequest type "${payload.type}"` };
+
+  const profile = payload.profileName ? store.findOrCreateUser(payload.profileName) : null;
+  if (!profile) return { ok: false, error: 'profileName is required' };
+  if (!payload.descriptionText) return { ok: false, error: 'no description was read from the page' };
+
+  const settings = getAiSettings();
+  if (settings.aiMethod !== 'auto' && !settings.apiKey) {
+    return { ok: false, error: 'no ChatGPT API key is registered on this server yet -- set one from the bot app' };
+  }
+
+  try {
+    const { text, model } = await generateContent(profile, payload.descriptionText, settings, {
+      makeAppRequest: (msg, opts) => makeExtRequest(installId, msg, opts),
+    });
+    return { ok: true, text, model };
+  } catch (error) {
+    return { ok: false, error: error.message };
+  }
+}
 
 const shutdown = () => {
   console.log('\n[server] shutting down');
