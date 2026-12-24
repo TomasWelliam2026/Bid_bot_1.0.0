@@ -443,6 +443,18 @@ function createWindow() {
   win.on("page-title-updated", (e) => e.preventDefault());
   // Above ordinary windows, but below the screen saver and system dialogs.
   if (settings.alwaysOnTop !== false) win.setAlwaysOnTop(true, "floating");
+  // Confirmed live: clicking another window (e.g. File Explorer) could still
+  // bring that window above this one, even with alwaysOnTop set -- Windows
+  // still visible (IsWindowVisible stays true; it isn't the same as
+  // collapseToTray's win.hide()), just covered by whatever was just
+  // activated, which reads to the person using it as the app vanishing.
+  // Re-calling setAlwaysOnTop with the same level Electron already has
+  // recorded turned out to be a no-op (no SetWindowPos, so no z-order
+  // change) -- moveTop() is what actually forces it back above whatever
+  // just took focus, within its own always-on-top band.
+  win.on("blur", () => {
+    if (win && settings.alwaysOnTop !== false) win.moveTop();
+  });
 
   // Kept on every virtual desktop (Windows' "Task View"), not only the one
   // it opened on — alwaysOnTop alone only keeps it above other windows on
