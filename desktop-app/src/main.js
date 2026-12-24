@@ -573,15 +573,19 @@ function collapseToTray() {
   });
 }
 
-// The window stays open regardless of focus — only the tray icon (toggle)
-// or the panel's own × (collapseToTray, via win:close) fold it away now.
+// The window stays open regardless of focus — only the panel's own × folds
+// it away now (collapseToTray, via win:close). Clicking the tray icon used
+// to also fold it away while shown, which meant the app could disappear from
+// something that wasn't the × button at all; now it only ever expands, and
+// does nothing if the window is already shown (clicking it again just
+// refocuses, below).
 // lastBlurFold is kept at 0 forever, so the "just folded from a blur" guard
 // below is permanently false, which is fine: there is no blur-fold left for
 // a tray click to be mistaken for.
 let lastBlurFold = 0;
 
 const toggleFromTray = () => {
-  if (shown) return collapseToTray();
+  if (shown) return win?.focus();
   if (Date.now() - lastBlurFold < 400) return;
   expandFromTray();
 };
@@ -1359,8 +1363,12 @@ app.whenReady().then(async () => {
   ipcMain.handle("disconnect-profile", async (_e, id) => ({ ok: true, profileId: id, ...(await disconnectProfile(id)) }));
   ipcMain.handle("list-profiles", () => [...engines.entries()].map(([id, eng]) => ({ id, ...eng.browser.status() })));
 
-  // The panel's own title bar buttons.
-  ipcMain.handle("win:minimize", () => collapseToTray());
+  // The panel's own title bar buttons. Only the × (win:close, below) folds
+  // the app into the tray -- the minimize button used to do the same thing,
+  // which meant the app could disappear from a button that didn't say
+  // "close" or carry an × at all. A no-op leaves clicking it visibly do
+  // nothing rather than silently collapsing the app from an unexpected button.
+  ipcMain.handle("win:minimize", () => false);
   ipcMain.handle("win:toggleMaximize", () => {
     if (!win) return false;
     if (win.isMaximized()) win.unmaximize();
