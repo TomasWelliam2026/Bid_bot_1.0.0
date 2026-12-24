@@ -441,8 +441,12 @@ function createWindow() {
   // The window keeps the app's own title; the panel page's <title> would
   // otherwise replace it.
   win.on("page-title-updated", (e) => e.preventDefault());
-  // Above ordinary windows, but below the screen saver and system dialogs.
-  if (settings.alwaysOnTop !== false) win.setAlwaysOnTop(true, "floating");
+  // "floating" sits above ordinary windows but can still lose out to another
+  // app that also asks to stay on top (e.g. Octo Browser) -- "screen-saver"
+  // is the highest level Electron exposes, same band ensureNotice()'s alert
+  // card already uses, so nothing short of an actual system dialog can cover
+  // it.
+  if (settings.alwaysOnTop !== false) win.setAlwaysOnTop(true, "screen-saver");
   // Confirmed live: clicking another window (e.g. File Explorer) could still
   // bring that window above this one, even with alwaysOnTop set -- Windows
   // still visible (IsWindowVisible stays true; it isn't the same as
@@ -1397,7 +1401,7 @@ app.whenReady().then(async () => {
 
   ipcMain.handle("app:onTop", (_e, on) => {
     saveSettings({ alwaysOnTop: !!on });
-    win?.setAlwaysOnTop(!!on, "floating");
+    win?.setAlwaysOnTop(!!on, "screen-saver");
     pushStatus();
     return !!on;
   });
