@@ -583,7 +583,7 @@ function animate(from, to, opFrom, opTo, done) {
 }
 
 function expandFromTray() {
-  if (!win) return;
+  if (!win || shown) return;
   if (win.isMaximized()) win.unmaximize();
   const { width, height } = win.getBounds();
   const a = anchorFor({ width, height });
@@ -610,19 +610,20 @@ function collapseToTray() {
   });
 }
 
-// The window stays open regardless of focus — only the panel's own × folds
-// it away now (collapseToTray, via win:close). Clicking the tray icon used
-// to also fold it away while shown, which meant the app could disappear from
-// something that wasn't the × button at all; now it only ever expands, and
-// does nothing if the window is already shown (clicking it again just
-// refocuses, below).
+// Restored to a plain show/hide toggle: the × (win:close, below) still
+// folds it away too, but the tray icon doing the same thing when the window
+// is already shown is also the only way to recover if the window ever ends
+// up visually stuck -- e.g. opacity 0 at its folded-away position with
+// `shown` stuck true, which a bare win.focus() can't fix but a full
+// collapse-then-expand cycle (one click each) always can, since both halves
+// always finish by snapping bounds/opacity to a freshly computed value.
 // lastBlurFold is kept at 0 forever, so the "just folded from a blur" guard
 // below is permanently false, which is fine: there is no blur-fold left for
 // a tray click to be mistaken for.
 let lastBlurFold = 0;
 
 const toggleFromTray = () => {
-  if (shown) return win?.focus();
+  if (shown) return collapseToTray();
   if (Date.now() - lastBlurFold < 400) return;
   expandFromTray();
 };
