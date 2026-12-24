@@ -517,6 +517,25 @@ let animTimer = null;
 let shown = false;
 const ANIM_MS = 220;
 
+// A blur-triggered moveTop() (below) turned out not to be enough on its own:
+// a page the bot is automating can keep pulling Windows' foreground privilege
+// back to its own browser tab for seconds at a stretch (typing an answer,
+// clicking through a multi-step form), which the single blur that started
+// that run never gets a second chance to react to. Polling moveTop() the
+// whole time the window is shown covers that -- cheap enough (it is a no-op
+// z-order check when already on top) to just leave running.
+let keepOnTopTimer = null;
+function startKeepOnTop() {
+  clearInterval(keepOnTopTimer);
+  keepOnTopTimer = setInterval(() => {
+    if (win && shown && settings.alwaysOnTop !== false) win.moveTop();
+  }, 500);
+}
+function stopKeepOnTop() {
+  clearInterval(keepOnTopTimer);
+  keepOnTopTimer = null;
+}
+
 // Where the window sits when shown, and the direction it travels from the
 // icon: away from the taskbar, whichever screen edge that is on.
 function anchorFor(size) {
@@ -577,11 +596,13 @@ function expandFromTray() {
   win.show();
   win.focus();
   animate(start, end, 0, 1);
+  startKeepOnTop();
 }
 
 function collapseToTray() {
   if (!win || !shown) return;
   shown = false;
+  stopKeepOnTop();
   const b = win.getBounds();
   const a = anchorFor(b);
   animate(b, { x: b.x + a.dx, y: b.y + a.dy, width: b.width, height: b.height }, win.getOpacity(), 0, () => {
