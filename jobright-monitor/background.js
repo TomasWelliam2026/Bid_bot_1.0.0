@@ -3319,6 +3319,69 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
   return { ok: false, error: `ChatGPT did not finish answering within the ${Math.round(timeoutMs / 1000)}s safety limit` };
 }
 
+// What the bot app's Model dropdown is actually populated from: the live
+// text of every entry in whatever ChatGPT tab is already open's own model
+// picker, read the same way CHATGPT_SEND_FN's modelLabel matching does
+// later, rather than a hand-maintained list that goes stale the moment
+// OpenAI renames or retires a tier (confirmed live: the "gpt-4o-mini" this
+// app shipped with had already stopped existing in ChatGPT's own menu).
+// Opens the picker just long enough to read it, then closes it again without
+// selecting anything -- same as CHATGPT_SEND_FN's own "nothing matched"
+// fallback.
+async function listChatGptModels() {
+  let tab;
+  try {
+    tab = await findOrOpenChatGptTab();
+  } catch (err) {
+    return { ok: false, error: `could not open ChatGPT (${err?.message || err})` };
+  }
+  let results;
+  try {
+    results = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: () => {
+        const qs = (sel) => document.querySelector(sel);
+        const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+        const firstMatch = (...finders) => {
+          for (const find of finders) {
+            try {
+              const el = find();
+              if (el) return el;
+            } catch {
+              // that way of recognizing it does not apply here — try the next
+            }
+          }
+          return null;
+        };
+        const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+        const findModelButton = () =>
+          firstMatch(
+            () => qs('button[aria-label="Select ChatGPT model"]'),
+            () => qs('[data-testid="model-switcher-dropdown-button"]'),
+            () => qsa("button").find((b) => /\bgpt-?5|\bgpt-?4|\bo3\b|\bo4\b/i.test(b.textContent || ""))
+          );
+        return (async () => {
+          const button = findModelButton();
+          if (!button) return { error: "ChatGPT's model picker was not found on this tab" };
+          button.click();
+          await sleep(500);
+          const names = qsa('[role="menuitem"], [role="menuitemradio"], [role="option"]')
+            .map((el) => el.textContent.trim())
+            .filter(Boolean);
+          button.click(); // close the menu again without selecting anything
+          return { models: [...new Set(names)] };
+        })();
+      }
+    });
+  } catch (err) {
+    return { ok: false, error: `could not run in the ChatGPT tab (${err?.message || err}) — is it open and loaded?` };
+  }
+  const result = results?.[0]?.result;
+  if (!result) return { ok: false, error: "the ChatGPT tab gave no answer" };
+  if (result.error) return { ok: false, error: result.error };
+  return { ok: true, models: result.models };
+}
+
 // ---------------------------------------------------------------------------
 // Resume generation
 //
@@ -5067,6 +5130,10 @@ export async function handle(msg) {
         timeoutMs: msg.timeoutMs,
         batch: msg.batch
       });
+
+    // Backs the bot app's Model dropdown — see listChatGptModels.
+    case "CHATGPT_MODELS":
+      return listChatGptModels();
 
     // Manual's Catch Job, for a profile reached through the connector
     // extension — the same read desktop-app/src/mcp-browser.js's catchJob()

@@ -1194,7 +1194,10 @@ function buildBar() {
       <span class="field-label">ChatGPT API key</span>
       <input type="password" class="bb-ai-key" placeholder="sk-…" autocomplete="off">
       <span class="field-label">Model</span>
-      <input type="text" class="bb-ai-model" value="gpt-4o-mini">
+      <div class="controls bb-ai-model-row">
+        <select class="bb-ai-model"></select>
+        <button type="button" class="bb-ai-model-refresh" title="Reload the list from ChatGPT">⟳</button>
+      </div>
       <span class="field-label">Method</span>
       <div class="controls bb-ai-method-row">
         <select class="bb-ai-method"></select>
@@ -1207,11 +1210,42 @@ function buildBar() {
     const method = aiPanel.querySelector(".bb-ai-method");
     method.append(new Option("Direct API call", "api"), new Option("The extension's own ChatGPT tab", "auto"));
     aiPanel.querySelector(".bb-ai-row").style.marginTop = "10px";
+    const modelRow = aiPanel.querySelector(".bb-ai-model-row");
+    Object.assign(modelRow.style, { alignItems: "center", gap: "8px", marginTop: "0" });
+    aiPanel.querySelector(".bb-ai-model").style.width = "50%";
 
     const keyInput = aiPanel.querySelector(".bb-ai-key");
     const modelInput = aiPanel.querySelector(".bb-ai-model");
     const methodSelect = aiPanel.querySelector(".bb-ai-method");
     const msg = aiPanel.querySelector(".bb-ai-msg");
+
+    // The model tier names are ChatGPT's own to rename or retire whenever it
+    // likes (this panel shipped with "gpt-4o-mini" as a free-text default,
+    // which had already stopped existing in ChatGPT's own menu by the time
+    // this was replaced) -- so the list is read live from whatever ChatGPT
+    // tab a connected extension can reach, rather than hand-maintained here.
+    // The currently-saved value is always kept selectable even when the live
+    // list doesn't (yet) agree with it, so loading this panel never silently
+    // changes what's actually saved.
+    async function loadChatGptModels(selected) {
+      const prior = selected ?? modelInput.value;
+      modelInput.innerHTML = "";
+      modelInput.disabled = true;
+      modelInput.append(new Option("Loading…", prior || ""));
+      const reply = await ipcRenderer.invoke("app:listChatGptModels").catch((err) => ({ ok: false, error: err?.message }));
+      modelInput.innerHTML = "";
+      modelInput.disabled = false;
+      const names = reply?.ok ? reply.models || [] : [];
+      if (prior && !names.includes(prior)) names.unshift(prior);
+      if (!names.length) names.push("gpt-4o-mini");
+      for (const name of names) modelInput.append(new Option(name, name));
+      modelInput.value = prior || names[0];
+      if (!reply?.ok) {
+        msg.textContent = `Couldn't read ChatGPT's model list (${friendlyError(reply?.error) || "unknown error"}) — showing the saved value only.`;
+        msg.style.color = "var(--danger, #c0392b)";
+      }
+    }
+    aiPanel.querySelector(".bb-ai-model-refresh").addEventListener("click", () => loadChatGptModels());
 
     // A saved key never leaves the server, so this field can't ever show the
     // real value back — but leaving it visibly empty looked like the key had
@@ -1247,7 +1281,7 @@ function buildBar() {
       const reply = await ipcRenderer.invoke("app:getAiSettings").catch(() => null);
       if (reply?.ok) {
         const s = reply.settings || {};
-        modelInput.value = s.model || "gpt-4o-mini";
+        await loadChatGptModels(s.model || "gpt-4o-mini");
         methodSelect.value = s.aiMethod || "api";
         setKeyState(Boolean(s.apiKeySet));
         keyInput.placeholder = "sk-…";

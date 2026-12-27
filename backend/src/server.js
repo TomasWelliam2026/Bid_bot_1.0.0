@@ -594,6 +594,35 @@ app.post('/api/admin/ai-settings/test', async (req, res) => {
   }
 });
 
+// Backs the bot app's Model field with a live dropdown instead of free text
+// -- see jobright-monitor/background.js's listChatGptModels/CHATGPT_MODELS.
+// Model tiers are OpenAI's to rename or retire whenever they like (this app
+// shipped with "gpt-4o-mini" as its default, which had already stopped
+// existing in ChatGPT's own menu by the time this was added), so reading
+// the live menu beats hand-maintaining a list that goes stale under us.
+// Needs any one connected extension install willing to open/use a ChatGPT
+// tab -- which one does not matter, since ChatGPT itself is one account
+// shared across whichever profile happens to ask.
+app.get('/api/admin/ai-settings/chatgpt-models', async (_req, res) => {
+  const installIds = extLink.rosterEntries().map((e) => e.installId);
+  if (!installIds.length) return res.status(502).json({ ok: false, error: 'no extension is connected to ask ChatGPT through' });
+  // Tried in turn, not just the first: an install still running an older
+  // extension build (CHATGPT_MODELS is new) answers "unknown message type"
+  // rather than a model list, which should not sink the whole request when
+  // another connected install can actually answer it.
+  let lastError = null;
+  for (const installId of installIds) {
+    try {
+      const value = await makeExtRequest(installId, { type: 'CHATGPT_MODELS' }, { timeoutMs: 30000 });
+      if (value?.ok) return res.json({ ok: true, models: value.models || [] });
+      lastError = value?.error || 'could not read ChatGPT\u2019s model list';
+    } catch (error) {
+      lastError = error.message;
+    }
+  }
+  res.status(502).json({ ok: false, error: lastError });
+});
+
 /** The shared secret every extension install must present in its `hello`
  *  (see ext-link-server.js). Minted on first request if nothing is set yet
  *  -- EXT_CONNECTOR_TOKEN in the environment, if given, always wins and is
