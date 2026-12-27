@@ -1205,11 +1205,7 @@ function buildBar() {
     Object.assign(methodRow.style, { alignItems: "center", gap: "8px", marginTop: "0" });
     aiPanel.querySelector(".bb-ai-method").style.width = "50%";
     const method = aiPanel.querySelector(".bb-ai-method");
-    method.append(
-      new Option("Direct API call", "api"),
-      new Option("The extension's own ChatGPT tab", "auto"),
-      new Option("The extension's own Claude tab", "claude")
-    );
+    method.append(new Option("Direct API call", "api"), new Option("The extension's own ChatGPT tab", "auto"));
     aiPanel.querySelector(".bb-ai-row").style.marginTop = "10px";
 
     const keyInput = aiPanel.querySelector(".bb-ai-key");

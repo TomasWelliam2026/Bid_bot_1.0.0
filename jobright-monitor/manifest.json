@@ -33,8 +33,7 @@
     "https://api.openai.com/*",
     "https://mail.google.com/*",
     "https://chatgpt.com/*",
-    "https://chat.openai.com/*",
-    "https://claude.ai/*"
+    "https://chat.openai.com/*"
   ],
   "optional_host_permissions": ["https://*/*", "http://*/*"],
 
