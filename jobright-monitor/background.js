@@ -2983,13 +2983,29 @@ async function findOrOpenChatGptTab() {
 const CHATGPT_BATCH_SIZE = 10;
 const CHATGPT_BATCH_KEY = "chatgptAutoBatch";
 
+// ChatGPT's own conversation id, out of a real tab URL (confirmed live:
+// https://chatgpt.com/c/<uuid-like-id>) -- null on the blank new-chat screen
+// (no /c/... yet) or anywhere else on the site.
+const CONVERSATION_ID_RE = /\/c\/([a-z0-9-]+)/i;
+const conversationIdOf = (url) => CONVERSATION_ID_RE.exec(url || "")?.[1] || null;
+
 async function nextChatGptBatchTab() {
   const { [CHATGPT_BATCH_KEY]: batch = null } = await chrome.storage.local.get(CHATGPT_BATCH_KEY);
   let tab = null;
   if (batch?.tabId && batch.count < CHATGPT_BATCH_SIZE) {
     try {
       const candidate = await chrome.tabs.get(batch.tabId);
-      if (/^https:\/\/(chat\.openai\.com|chatgpt\.com)\//.test(candidate.url || "")) tab = candidate;
+      const stillChatGpt = /^https:\/\/(chat\.openai\.com|chatgpt\.com)\//.test(candidate.url || "");
+      // The tab being open and on chatgpt.com is not, on its own, still "the
+      // same session": the user (or anything else) may have navigated it to
+      // a different conversation, back to a blank new chat, or anywhere
+      // else on the site since the last ask. Any of those means the
+      // conversation this batch was continuing is no longer what is
+      // actually open there, so a new session is needed even though the
+      // 10-ask count has not run out yet -- checked against the real,
+      // current URL every time, not assumed from the count alone.
+      const stillSameConversation = stillChatGpt && batch.conversationId && conversationIdOf(candidate.url) === batch.conversationId;
+      if (stillSameConversation) tab = candidate;
     } catch {
       // that tab is gone — a fresh one starts the count over, below
     }
@@ -3003,8 +3019,35 @@ async function nextChatGptBatchTab() {
     await waitForTabLoad(tab.id);
   }
 
-  await chrome.storage.local.set({ [CHATGPT_BATCH_KEY]: { tabId: tab.id, count: count + 1 } });
+  // conversationId is filled in once this ask actually lands on a real
+  // conversation (see recordBatchConversation) -- left out on a fresh
+  // session rather than carried over, so a stale id from the conversation
+  // just abandoned can never be compared against by mistake.
+  await chrome.storage.local.set({
+    [CHATGPT_BATCH_KEY]: { tabId: tab.id, count: count + 1, conversationId: fresh ? null : batch.conversationId }
+  });
   return { tab, fresh };
+}
+
+// Records which real conversation this batch is now continuing, once an ask
+// in it actually lands on one -- see nextChatGptBatchTab's own
+// stillSameConversation check, which this is what makes possible. Best-
+// effort and silent: if this never runs (the ask errored before getting
+// here) or the tab has since moved on to a newer batch, the next
+// nextChatGptBatchTab call simply treats that as "not the same conversation"
+// and starts fresh, which is the safe outcome either way.
+async function recordBatchConversation(tabId) {
+  const { [CHATGPT_BATCH_KEY]: batch = null } = await chrome.storage.local.get(CHATGPT_BATCH_KEY);
+  if (!batch || batch.tabId !== tabId) return;
+  let url;
+  try {
+    ({ url } = await chrome.tabs.get(tabId));
+  } catch {
+    return;
+  }
+  const conversationId = conversationIdOf(url);
+  if (!conversationId || conversationId === batch.conversationId) return;
+  await chrome.storage.local.set({ [CHATGPT_BATCH_KEY]: { ...batch, conversationId } });
 }
 
 // Both run inside the ChatGPT tab itself — no closure over anything outside
@@ -3395,9 +3438,16 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
     if (poll.error) return { ok: false, error: poll.error };
     if (poll.done) {
       if (!poll.text) return { ok: false, error: "ChatGPT returned an empty answer" };
-      // Best-effort: a reply with no generated file just returns text, same
-      // as before -- a failure capturing attachments should never sink an
-      // otherwise-successful answer.
+      // Best-effort, both of these: a reply with no generated file just
+      // returns text as before, and a batch tab that has now landed on a
+      // real conversation records which one -- see nextChatGptBatchTab's own
+      // stillSameConversation check -- but neither failing should ever sink
+      // an otherwise-successful answer.
+      if (batch) {
+        try {
+          await recordBatchConversation(tab.id);
+        } catch {}
+      }
       let files = [];
       try {
         files = await captureChatGptAttachments(tab.id);
