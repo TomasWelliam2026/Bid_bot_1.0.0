@@ -1219,20 +1219,34 @@ function buildBar() {
     const methodSelect = aiPanel.querySelector(".bb-ai-method");
     const msg = aiPanel.querySelector(".bb-ai-msg");
 
-    // The model tier names are ChatGPT's own to rename or retire whenever it
-    // likes (this panel shipped with "gpt-4o-mini" as a free-text default,
-    // which had already stopped existing in ChatGPT's own menu by the time
-    // this was replaced) -- so the list is read live from whatever ChatGPT
-    // tab a connected extension can reach, rather than hand-maintained here.
-    // The currently-saved value is always kept selectable even when the live
-    // list doesn't (yet) agree with it, so loading this panel never silently
-    // changes what's actually saved.
-    async function loadChatGptModels(selected) {
+    // Two different lists live behind the same field, and they are NOT
+    // interchangeable (confirmed live: sending a ChatGPT-tab label like
+    // "GPT-6.2 Sol" as a Direct API call's model id got a 400 back from
+    // OpenAI). "Direct API call" sends `model` straight to OpenAI's chat
+    // completions API, so it needs a real API model id (what
+    // app:listOpenAiModels reads from OpenAI's own /v1/models for the
+    // current key); "The extension's own ChatGPT tab" instead picks an
+    // option out of ChatGPT's own web UI, by matching this value against
+    // the label text in its model picker (what app:listChatGptModels reads
+    // live from a connected extension's tab) -- neither list is hand-
+    // maintained here, since both ChatGPT's UI labels and OpenAI's model
+    // ids are each other's to rename or retire without notice (this panel
+    // shipped with "gpt-4o-mini" as a free-text default that had already
+    // stopped existing in ChatGPT's own menu by the time this was
+    // replaced). The currently-saved value is always kept selectable even
+    // when the live list doesn't (yet) agree with it, so loading this panel
+    // never silently changes what's actually saved.
+    async function loadModelOptions(selected) {
       const prior = selected ?? modelInput.value;
       modelInput.innerHTML = "";
       modelInput.disabled = true;
       modelInput.append(new Option("Loading…", prior || ""));
-      const reply = await ipcRenderer.invoke("app:listChatGptModels").catch((err) => ({ ok: false, error: err?.message }));
+      const reply =
+        methodSelect.value === "api"
+          ? await ipcRenderer
+              .invoke("app:listOpenAiModels", keyInput.value.trim() && !keySet() ? { apiKey: keyInput.value.trim() } : {})
+              .catch((err) => ({ ok: false, error: err?.message }))
+          : await ipcRenderer.invoke("app:listChatGptModels").catch((err) => ({ ok: false, error: err?.message }));
       modelInput.innerHTML = "";
       modelInput.disabled = false;
       const names = reply?.ok ? reply.models || [] : [];
@@ -1241,11 +1255,13 @@ function buildBar() {
       for (const name of names) modelInput.append(new Option(name, name));
       modelInput.value = prior || names[0];
       if (!reply?.ok) {
-        msg.textContent = `Couldn't read ChatGPT's model list (${friendlyError(reply?.error) || "unknown error"}) — showing the saved value only.`;
+        const source = methodSelect.value === "api" ? "OpenAI's model list" : "ChatGPT's model list";
+        msg.textContent = `Couldn't read ${source} (${friendlyError(reply?.error) || "unknown error"}) — showing the saved value only.`;
         msg.style.color = "var(--danger, #c0392b)";
       }
     }
-    aiPanel.querySelector(".bb-ai-model-refresh").addEventListener("click", () => loadChatGptModels());
+    aiPanel.querySelector(".bb-ai-model-refresh").addEventListener("click", () => loadModelOptions());
+    methodSelect.addEventListener("change", () => loadModelOptions());
 
     // A saved key never leaves the server, so this field can't ever show the
     // real value back — but leaving it visibly empty looked like the key had
@@ -1281,9 +1297,9 @@ function buildBar() {
       const reply = await ipcRenderer.invoke("app:getAiSettings").catch(() => null);
       if (reply?.ok) {
         const s = reply.settings || {};
-        await loadChatGptModels(s.model || "gpt-4o-mini");
         methodSelect.value = s.aiMethod || "api";
         setKeyState(Boolean(s.apiKeySet));
+        await loadModelOptions(s.model || "gpt-4o-mini");
         keyInput.placeholder = "sk-…";
       } else if (reply?.error) {
         msg.textContent = friendlyError(reply.error);

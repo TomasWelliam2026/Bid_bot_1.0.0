@@ -9,7 +9,7 @@ import { excerpt } from './html.js';
 import { resumeHtml } from './resumeTemplate.js';
 import { FILED_KINDS, removeFiles, storeSubmission } from './storage.js';
 import { createExtLinkServer } from './ext-link-server.js';
-import { generateContent, testDirectConnection } from './ai.js';
+import { generateContent, testDirectConnection, listOpenAiModels } from './ai.js';
 
 const store = new Store(config.storeDir);
 
@@ -621,6 +621,22 @@ app.get('/api/admin/ai-settings/chatgpt-models', async (_req, res) => {
     }
   }
   res.status(502).json({ ok: false, error: lastError });
+});
+
+// Backs the same Model dropdown for the "Direct API call" method instead --
+// real OpenAI API model ids (what that method actually sends as `model`),
+// not the ChatGPT-tab labels chatgpt-models above reads (confirmed live:
+// sending one of those labels as a model id gets a 400 back from OpenAI).
+// Accepts an unsaved apiKey in the body so a freshly-typed key can be
+// checked before Save, same as /ai-settings/test.
+app.post('/api/admin/ai-settings/openai-models', async (req, res) => {
+  const apiKey = req.body?.apiKey || getAiSettings().apiKey;
+  try {
+    const models = await listOpenAiModels(apiKey);
+    res.json({ ok: true, models });
+  } catch (error) {
+    res.status(502).json({ ok: false, error: error.message });
+  }
 });
 
 /** The shared secret every extension install must present in its `hello`

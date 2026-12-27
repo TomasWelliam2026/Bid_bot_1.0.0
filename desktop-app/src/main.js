@@ -1364,6 +1364,7 @@ app.whenReady().then(async () => {
   ipcMain.handle("app:testAiSettings", (_e, body) => serverAdminFetch("/api/admin/ai-settings/test", { method: "POST", body: body || {} }));
   ipcMain.handle("app:revealAiApiKey", () => serverAdminFetch("/api/admin/ai-settings/reveal"));
   ipcMain.handle("app:listChatGptModels", () => serverAdminFetch("/api/admin/ai-settings/chatgpt-models"));
+  ipcMain.handle("app:listOpenAiModels", (_e, body) => serverAdminFetch("/api/admin/ai-settings/openai-models", { method: "POST", body: body || {} }));
   // Same on-demand reveal as Octo's token field (app:saveOcto already
   // returns its real token every time) — the Server admin key just never
   // had an equivalent, so its own field could only ever show the saved-dots

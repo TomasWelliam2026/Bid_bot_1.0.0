@@ -136,3 +136,39 @@ export async function testDirectConnection({ apiKey, model }) {
   await completeChatDirect([{ role: 'user', content: 'Reply with the single word OK.' }], { apiKey, model });
   return true;
 }
+
+// Text models, by family: gpt-…, chatgpt-…, and the o-series (o3, o4-mini) --
+// identical to jobright-monitor/background.js's own WRITES_TEXT/NOT_FOR_WRITING/
+// SNAPSHOT, kept in sync: these are real OpenAI API model ids (what the
+// Direct API call method actually sends), not the labels ChatGPT's own web
+// UI shows in its model picker (what the "extension's own ChatGPT tab"
+// method matches against instead, via listChatGptModels in background.js) --
+// the two are not interchangeable, confirmed live by a 400 from OpenAI when
+// a ChatGPT-tab label ("GPT-6.2 Sol") was sent to this endpoint as a model id.
+const WRITES_TEXT = /^(gpt-|chatgpt-|o\d)/i;
+const NOT_FOR_WRITING =
+  /audio|realtime|tts|transcribe|whisper|embedding|image|dall-e|moderation|search|instruct|computer-use|codex|sora|deep-research|-pro\b/i;
+const SNAPSHOT = /-(\d{4}-\d{2}-\d{2}|\d{4})$/;
+
+/** The real OpenAI API model ids a key can use -- backs the bot app's Model
+ *  dropdown when its Method is "Direct API call". */
+export async function listOpenAiModels(apiKey) {
+  const key = String(apiKey || '').trim();
+  if (!key) throw new Error('no API key is registered on this server yet');
+  const res = await fetch('https://api.openai.com/v1/models', {
+    headers: { Authorization: `Bearer ${key}` },
+    signal: AbortSignal.timeout(20000),
+  });
+  let data = null;
+  try {
+    data = await res.json();
+  } catch {
+    data = null;
+  }
+  if (!res.ok) throw new Error(`HTTP ${res.status} \u2014 ${data?.error?.message || res.statusText}`);
+  const all = Array.isArray(data?.data) ? data.data : [];
+  const usable = all
+    .filter((m) => typeof m?.id === 'string' && WRITES_TEXT.test(m.id) && !NOT_FOR_WRITING.test(m.id))
+    .sort((a, b) => (b.created || 0) - (a.created || 0) || a.id.localeCompare(b.id));
+  return usable.filter((m) => !SNAPSHOT.test(m.id)).map((m) => m.id);
+}
