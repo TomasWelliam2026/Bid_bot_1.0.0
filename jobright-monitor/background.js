@@ -3338,17 +3338,25 @@ async function captureChatGptAttachments(tabId) {
           .filter(Boolean);
 
         // A bundled reply listing several files at once (e.g. "resume +
-        // cover letter + structured data" together): confirmed live, each
-        // file's own "Download" button carries no aria-label at all, and
-        // its immediate parent is the one element scoped to just that file
-        // -- "{filename}{description}Download", with no whitespace between
-        // them in textContent, hence matching straight through to a known
-        // extension rather than relying on a word boundary. Skipped for any
-        // button already claimed by the canvas-card pass above.
+        // cover letter + structured data" together): confirmed live in two
+        // different markups now, both without any aria-label on the file's
+        // own button -- once as a plain "Download" button, once as just the
+        // format badge ("DOCX"/"PDF"), so the button's own text is not a
+        // reliable thing to match on. What both share: the button's
+        // immediate parent is the one element scoped to just that file, and
+        // its textContent always starts "{filename}{description}" with no
+        // whitespace between them, followed by the badge/button text --
+        // sometimes with a space before it, sometimes not -- so matching
+        // straight through to a known extension at the very start of that
+        // text, regardless of what follows, finds the real file buttons
+        // either way and nothing else (every other button in a turn either
+        // carries its own aria-label, which rules it out, or sits under text
+        // that cannot match a filename at all). Skipped for any button
+        // already claimed by the canvas-card pass above.
         const claimed = new Set(canvasCards.map((c) => c.button));
         const EXT_RE = /^([\w.-]+?\.(?:docx|doc|pdf|json|csv|xlsx|txt|zip))/i;
         const bundleCards = Array.from(scope.querySelectorAll("button"))
-          .filter((b) => !claimed.has(b) && !b.getAttribute("aria-label") && (b.textContent || "").trim().toLowerCase() === "download")
+          .filter((b) => !claimed.has(b) && !b.getAttribute("aria-label"))
           .map((button) => {
             const m = EXT_RE.exec((button.parentElement?.textContent || "").trim());
             return m ? { name: m[1], button } : null;
