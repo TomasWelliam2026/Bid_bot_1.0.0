@@ -168,38 +168,55 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
     }
   }
 
-  // A file ChatGPT generated itself (its own code-interpreter tool producing
-  // a downloadable .docx, say) rather than this app rendering one from
-  // structured data -- see captureChatGptAttachments in
-  // jobright-monitor/background.js. Tracked the same way resume/resume_docx
-  // are -- one file per record, saved as-is plus a converted PDF twin (most
-  // places that take a resume still want a PDF, and there's no structured
-  // source to render from a template here, just the finished document).
-  // Only the first is kept if more than one came back: this app, like
-  // everywhere else in this file, files one resume per record.
+  // A file (or pair of files) ChatGPT generated itself -- its own
+  // code-interpreter/canvas tool producing a downloadable .docx and/or .pdf
+  // directly -- rather than this app rendering one from structured data. See
+  // captureChatGptAttachments in jobright-monitor/background.js: it hands
+  // back every file from ChatGPT's own reply, by its own real name, not just
+  // one. Tracked the same way resume/resume_docx are -- one .docx and one
+  // .pdf per record, saved as-is. Only the first of each extension is kept
+  // if more than one came back: this app, like everywhere else in this file,
+  // files one resume per record. When ChatGPT only produced the .docx (the
+  // original, more common case), a .pdf twin is still rendered from it by
+  // conversion -- most places that take a resume still want a PDF, and
+  // there's no structured source to render from a template here, just the
+  // finished document.
   if (generatedFiles.length) {
-    if (generatedFiles.length > 1) {
-      console.warn(`[generated] ${generatedFiles.length} files arrived for this record -- keeping only the first`);
+    const byExt = (ext) => generatedFiles.filter((f) => (f.name || '').toLowerCase().endsWith(`.${ext}`));
+    const docxFiles = byExt('docx');
+    const pdfFiles = byExt('pdf');
+    const extra = generatedFiles.length - docxFiles.length - pdfFiles.length;
+    if (docxFiles.length > 1 || pdfFiles.length > 1 || extra > 0) {
+      console.warn(
+        `[generated] ${generatedFiles.length} files arrived for this record ` +
+          `(${docxFiles.length} .docx, ${pdfFiles.length} .pdf, ${extra} other) -- keeping only the first of each`,
+      );
     }
-    const buf = Buffer.from(generatedFiles[0].base64, 'base64');
     const base = fileBase('generated', company, profile);
 
-    const docxFile = path.join(dir, `${base}.docx`);
-    if (await exists(docxFile)) {
-      console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
-    } else {
-      await fs.writeFile(docxFile, buf);
+    if (docxFiles.length) {
+      const docxFile = path.join(dir, `${base}.docx`);
+      if (await exists(docxFile)) {
+        console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
+      } else {
+        await fs.writeFile(docxFile, Buffer.from(docxFiles[0].base64, 'base64'));
+      }
+      written.generated_docx = docxFile;
+      stats.generated_docx = { ext: 'docx' };
     }
-    written.generated_docx = docxFile;
-    stats.generated_docx = { ext: 'docx' };
 
     const pdfFile = path.join(dir, `${base}.pdf`);
     if (await exists(pdfFile)) {
       written.generated_pdf = pdfFile;
       stats.generated_pdf = { ext: 'pdf', kept: true };
-    } else {
+    } else if (pdfFiles.length) {
+      // ChatGPT generated the PDF itself -- filed as-is, no conversion needed.
+      await fs.writeFile(pdfFile, Buffer.from(pdfFiles[0].base64, 'base64'));
+      written.generated_pdf = pdfFile;
+      stats.generated_pdf = { ext: 'pdf' };
+    } else if (docxFiles.length) {
       try {
-        const { pdf, pages: pageCount, lost } = await convertDocxToPdf(buf, {
+        const { pdf, pages: pageCount, lost } = await convertDocxToPdf(Buffer.from(docxFiles[0].base64, 'base64'), {
           title: 'Resume',
           subtitle: [company, jobTitle].filter(Boolean).join(' - '),
           url: jobUrl || '',
