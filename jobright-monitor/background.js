@@ -3255,6 +3255,75 @@ function CHATGPT_POLL_FN() {
 // CHATGPT_BATCH_SIZE asks before starting a fresh one (nextChatGptBatchTab);
 // `batch: false` (Test connection) always starts its own fresh one and
 // never touches that count, since a one-off check is not one of the 10.
+// Grabs any file ChatGPT generated for its last reply (e.g. a .docx from its
+// own code-interpreter tool), so a prompt asking for "a downloadable resume
+// file" can hand back real file bytes instead of only prose. ChatGPT builds
+// the file as an in-page Blob only once its "Download file" button is
+// clicked (confirmed live: there is no plain <a href> to just read off the
+// page, and the backend-api download URL it fetches is single-use-signed —
+// not worth depending on over just capturing the Blob the page itself
+// already assembles). Must run in the MAIN world: an isolated-world
+// override of URL.createObjectURL would patch a different JS realm's URL
+// than the one the page's own code calls.
+async function captureChatGptAttachments(tabId) {
+  const results = await chrome.scripting.executeScript({
+    target: { tabId },
+    world: "MAIN",
+    func: () => {
+      const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+      const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+      return (async () => {
+        // Each [data-turn-key] wraps one whole exchange (the user's message
+        // AND the assistant's reply together, confirmed live) -- not just the
+        // assistant side, so the last one is simply the latest exchange, no
+        // role attribute needed (data-message-author-role does not exist on
+        // this ChatGPT build, confirmed live: it matched zero elements).
+        const turnEls = qsa("[data-turn-key]");
+        const scope = turnEls[turnEls.length - 1] || null;
+        if (!scope) return { files: [] };
+        const cards = Array.from(scope.querySelectorAll('button[aria-label^="Open preview of "]'))
+          .map((preview) => {
+            const name = (preview.getAttribute("aria-label") || "").replace(/^Open preview of /, "").trim();
+            let card = preview.parentElement;
+            while (card && card !== scope && !card.querySelector('button[aria-label="Download file"]')) card = card.parentElement;
+            const button = card?.querySelector('button[aria-label="Download file"]');
+            return button ? { name, button } : null;
+          })
+          .filter(Boolean);
+        if (!cards.length) return { files: [] };
+
+        const captured = [];
+        const origCreateObjectURL = URL.createObjectURL;
+        URL.createObjectURL = function (obj) {
+          const url = origCreateObjectURL.call(URL, obj);
+          if (obj instanceof Blob) captured.push({ url, blob: obj });
+          return url;
+        };
+        const files = [];
+        try {
+          for (const { name, button } of cards) {
+            const before = captured.length;
+            button.click();
+            const start = Date.now();
+            while (captured.length === before && Date.now() - start < 15000) await sleep(100);
+            const entry = captured[captured.length - 1];
+            if (!entry || captured.length === before) continue;
+            const buf = await entry.blob.arrayBuffer();
+            const bytes = new Uint8Array(buf);
+            let bin = "";
+            for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+            files.push({ name, mimeType: entry.blob.type || "application/octet-stream", size: entry.blob.size, base64: btoa(bin) });
+          }
+        } finally {
+          URL.createObjectURL = origCreateObjectURL;
+        }
+        return { files };
+      })();
+    }
+  });
+  return results?.[0]?.result?.files || [];
+}
+
 async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false, signal } = {}) {
   let tab;
   let freshSession;
@@ -3314,7 +3383,17 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
     const poll = pollResults?.[0]?.result;
     if (!poll) return { ok: false, error: "the ChatGPT tab gave no answer" };
     if (poll.error) return { ok: false, error: poll.error };
-    if (poll.done) return poll.text ? { ok: true, text: poll.text } : { ok: false, error: "ChatGPT returned an empty answer" };
+    if (poll.done) {
+      if (!poll.text) return { ok: false, error: "ChatGPT returned an empty answer" };
+      // Best-effort: a reply with no generated file just returns text, same
+      // as before -- a failure capturing attachments should never sink an
+      // otherwise-successful answer.
+      let files = [];
+      try {
+        files = await captureChatGptAttachments(tab.id);
+      } catch {}
+      return files.length ? { ok: true, text: poll.text, files } : { ok: true, text: poll.text };
+    }
   }
   return { ok: false, error: `ChatGPT did not finish answering within the ${Math.round(timeoutMs / 1000)}s safety limit` };
 }

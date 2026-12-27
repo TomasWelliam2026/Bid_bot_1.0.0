@@ -933,10 +933,15 @@ async function handleAppRequest(installId, payload) {
   }
 
   try {
-    const { text, model } = await generateContent(profile, payload.descriptionText, settings, {
+    const { text, model, files } = await generateContent(profile, payload.descriptionText, settings, {
       makeAppRequest: (msg, opts) => makeExtRequest(installId, msg, opts),
     });
-    return { ok: true, text, model };
+    // `files` only comes from the "auto" (ChatGPT-tab) method, and only when
+    // that reply itself included a generated, downloadable file -- see
+    // completeChatViaTab/captureChatGptAttachments. The requesting extension
+    // decides what (if anything) to do with it; parseModelAnswer/
+    // buildResumeHtml still work unchanged when it's empty.
+    return { ok: true, text, model, files: files || [] };
   } catch (error) {
     return { ok: false, error: error.message };
   }

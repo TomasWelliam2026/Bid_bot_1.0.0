@@ -111,7 +111,11 @@ async function completeChatViaTab(messages, settings, { makeAppRequest }) {
   );
   if (reply?.stopped) throw new Error('generation was stopped');
   if (!reply?.ok) throw new Error(reply?.error || 'the ChatGPT tab gave no answer');
-  return { text: reply.text, model: settings.model || 'chatgpt' };
+  // `files` is only present when ChatGPT's own reply included a generated,
+  // downloadable file (e.g. a .docx from its code-interpreter tool) -- see
+  // captureChatGptAttachments in jobright-monitor/background.js, which reads
+  // the real file bytes back out of the tab rather than just its prose reply.
+  return { text: reply.text, model: settings.model || 'chatgpt', files: reply.files || [] };
 }
 
 /**
