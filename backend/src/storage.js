@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { resumeDocx } from './docx.js';
+import { convertDocxToPdf } from './docxToPdf.js';
 import { renderHtmlToPdf } from './htmlPdf.js';
 import { htmlToPdf } from './pdf.js';
 import { styledResume } from './resumeTemplate.js';
@@ -86,10 +87,11 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
     const content = documents[kind];
     return content && (typeof content !== 'string' || content.trim());
   });
+  const generatedFiles = Array.isArray(documents.generatedFiles) ? documents.generatedFiles.filter((f) => f?.base64) : [];
 
   // A submission with nothing to render leaves no trace on disk. The record is
   // still the log entry it always was; there is just no folder to point it at.
-  if (carried.length === 0) return { dir: null, files: {}, stats: {} };
+  if (carried.length === 0 && generatedFiles.length === 0) return { dir: null, files: {}, stats: {} };
 
   const dir = path.join(root, todayFolder(date), safeName(company, 'unknown company'));
   await fs.mkdir(dir, { recursive: true });
@@ -153,6 +155,56 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
       await fs.writeFile(file, resumeDocx(documents.resume));
       written.resume_docx = file;
       stats.resume_docx = { ext: 'docx' };
+    }
+  }
+
+  // Files ChatGPT generated itself (its own code-interpreter tool producing a
+  // downloadable .docx, say) rather than this app rendering one from
+  // structured data -- see captureChatGptAttachments in
+  // jobright-monitor/background.js. Saved as-is, and converted to a PDF
+  // alongside it (not rendered from a template, since there is no
+  // structured source here -- just the finished document ChatGPT already
+  // built). A conversion failure still leaves the real .docx filed; it
+  // just has no PDF twin.
+  if (generatedFiles.length) {
+    written.generated = [];
+    for (const [i, file] of generatedFiles.entries()) {
+      const buf = Buffer.from(file.base64, 'base64');
+      const base = safeName(
+        String(file.name || '').replace(/\.[^./\\]+$/, ''),
+        `${fileBase('resume', company, profile)}_chatgpt_${i + 1}`,
+      );
+      const docxFile = path.join(dir, `${base}.docx`);
+      if (await exists(docxFile)) {
+        console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
+      } else {
+        await fs.writeFile(docxFile, buf);
+      }
+      const entry = { docx: docxFile };
+
+      const pdfFile = path.join(dir, `${base}.pdf`);
+      if (await exists(pdfFile)) {
+        entry.pdf = pdfFile;
+      } else {
+        try {
+          const { pdf, lost } = await convertDocxToPdf(buf, {
+            title: 'Resume',
+            subtitle: [company, jobTitle].filter(Boolean).join(' - '),
+            url: jobUrl || '',
+          });
+          await fs.writeFile(pdfFile, pdf);
+          entry.pdf = pdfFile;
+          if (lost) {
+            console.warn(
+              `[pdf] ${base}: ${lost} character(s) the built-in font cannot draw were replaced ` +
+                '— set PDF_FONT to a Unicode .ttf to keep them',
+            );
+          }
+        } catch (error) {
+          console.warn(`[pdf] could not convert ${base}.docx to PDF: ${error.message}`);
+        }
+      }
+      written.generated.push(entry);
     }
   }
 

@@ -152,6 +152,12 @@ app.post('/save-data', async (req, res) => {
     // same field, and what the archive and the dashboard call it throughout.
     cover: body.coverletter || body.cover || '',
     resume: body.resume || '',
+    // Any file ChatGPT itself generated for this resume (its own
+    // code-interpreter tool producing a .docx, say) -- see
+    // captureChatGptAttachments in jobright-monitor/background.js and
+    // storeSubmission's own handling of it. Not required: most submissions
+    // carry none.
+    generatedFiles: Array.isArray(body.generated_files) ? body.generated_files : [],
   };
 
   if (!company || !jobTitle) {

@@ -3574,7 +3574,12 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
     data: parsed,
     raw: text,
     warnings,
-    model: genReply.model
+    model: genReply.model,
+    // Only present when ChatGPT's own reply (the "auto"/ChatGPT-tab method)
+    // included a generated, downloadable file -- see captureChatGptAttachments
+    // in this same file and storeSubmission on the backend, which saves it
+    // and converts it to a PDF alongside the resume this app renders itself.
+    files: genReply.files || []
   };
 }
 
@@ -3682,6 +3687,11 @@ async function saveJob(job, detail, resume, signal, user) {
     // How well the model scored this resume against the job description —
     // shown on the dashboard now too, not only on the feed card.
     ats_score: resume?.data?.atsScore || null,
+    // Any file ChatGPT itself generated alongside its reply -- see
+    // generateResume/captureChatGptAttachments. Omitted (undefined, not an
+    // empty array) rather than sent as [] every time, since most resumes
+    // carry none and there is no reason to grow every payload for it.
+    generated_files: resume?.files?.length ? resume.files : undefined,
     user
   };
 
