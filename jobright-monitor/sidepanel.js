@@ -449,6 +449,7 @@ function appendOutcomes(container, results) {
       continue;
     }
     for (const w of r.resume.warnings || []) container.appendChild(tag("job-note warn", `${who}${w}`));
+    for (const n of r.resume.notes || []) container.appendChild(tag("job-note saved", `${who}${n}`));
     if (r.save?.ok) saved++;
     if (r.resume.data?.atsScore) {
       const score = String(r.resume.data.atsScore);

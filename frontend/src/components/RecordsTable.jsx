@@ -16,12 +16,15 @@ const KINDS = [
   ['resume', 'Resume'],
   // Only present when ChatGPT itself generated a file for this resume (its
   // own code-interpreter tool, say) rather than this app rendering one --
-  // see storage.js's storeSubmission. Most records have none.
-  ['generated_pdf', 'ChatGPT file'],
+  // see storage.js's storeSubmission. Most records have none. Labeled the
+  // same as `resume` above -- it is the resume, just sourced differently --
+  // and the two never both carry a path for the same record in practice, so
+  // there is nothing to tell apart here.
+  ['generated_pdf', 'Resume'],
   // Same, but for a cover letter ChatGPT generated as its own separate file
-  // in the same reply -- distinct from `cover` above, which is this app's
-  // own rendered cover letter from the JSON contract.
-  ['generated_cover_pdf', 'ChatGPT cover'],
+  // in the same reply -- labeled the same as `cover` above for the same
+  // reason.
+  ['generated_cover_pdf', 'Cover'],
 ];
 
 const when = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
@@ -36,8 +39,8 @@ const hasFiles = (record) => KINDS.some(([kind]) => record[`${kind}_path`]);
 const PROFILE_KINDS = new Map([
   ['resume', ['resume', 'resume']],
   ['cover', ['cover', 'cover letter']],
-  ['generated_pdf', ['ChatGPT file', 'ChatGPT-generated file']],
-  ['generated_cover_pdf', ['ChatGPT cover', 'ChatGPT-generated cover letter']],
+  ['generated_pdf', ['resume', 'resume']],
+  ['generated_cover_pdf', ['cover', 'cover letter']],
 ]);
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;

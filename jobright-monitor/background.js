@@ -3663,7 +3663,11 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
         coverletter: null,
         data: null,
         raw: text,
-        warnings: [
+        // Not `warnings` -- nothing here is wrong, this is just a different,
+        // equally successful path to the same result, and the panel colors
+        // `warnings` red. See the "saved"-styled `notes` case in
+        // appendOutcomes (sidepanel.js).
+        notes: [
           hasCover
             ? "ChatGPT generated the resume and cover letter as files directly (not the usual JSON) — filing them as-is."
             : "ChatGPT generated the resume as a file directly (not the usual JSON) — filing that file as-is, with no cover letter."
