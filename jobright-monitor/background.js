@@ -4207,6 +4207,15 @@ async function generateManual(input, requestId) {
   if (!selection.ok) return { ok: false, error: selection.error };
 
   const { signal, done } = trackedSignal();
+  // drain() (the feed pipeline) holds the service worker awake for its whole
+  // run so a long ChatGPT wait never gets the worker killed mid-answer --
+  // Manual's own Generate goes through the same long askChatGptTab wait (via
+  // buildFor/generateResume) but never held the worker awake for it. That
+  // left exactly the failure holdAwake's own comment describes: the worker
+  // idling out and dying mid-poll, the panel stuck on "Communicating..."
+  // forever with no error, since the promise that would have answered it was
+  // abandoned along with the worker. Confirmed live.
+  holdAwake();
   try {
     announceManualProgress(requestId, "Checking whether the collector already has this job…");
     const job = { href: url, company, title };
@@ -4234,6 +4243,7 @@ async function generateManual(input, requestId) {
       checkError: check.error
     });
   } finally {
+    releaseAwake();
     done();
   }
 }
