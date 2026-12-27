@@ -114,6 +114,21 @@ async function completeChatViaTab(messages, settings, { makeAppRequest }) {
   return { text: reply.text, model: settings.model || 'chatgpt' };
 }
 
+/** Same as completeChatViaTab above, for `aiMethod === 'claude'` -- a
+ *  claude.ai tab instead of a ChatGPT one (see jobright-monitor/background.js's
+ *  CLAUDE_TAB_RUN case/askClaudeTab, already wired to answer this). Claude has
+ *  no API-key path at all in this app, so this is its only way to run. */
+async function completeChatViaClaudeTab(messages, settings, { makeAppRequest }) {
+  const prompt = messages.map((m) => m.content).join('\n\n');
+  const reply = await makeAppRequest(
+    { type: 'CLAUDE_TAB_RUN', prompt, modelLabel: settings.model, timeoutMs: FETCH_TIMEOUT_MS, batch: true },
+    { timeoutMs: FETCH_TIMEOUT_MS + 5000 },
+  );
+  if (reply?.stopped) throw new Error('generation was stopped');
+  if (!reply?.ok) throw new Error(reply?.error || 'the Claude tab gave no answer');
+  return { text: reply.text, model: settings.model || 'claude' };
+}
+
 /**
  * Generates a resume + cover letter's raw text for one job description,
  * against one profile (a `users` row from store.js). `settings` is the
@@ -124,9 +139,9 @@ async function completeChatViaTab(messages, settings, { makeAppRequest }) {
  */
 export async function generateContent(profile, descriptionText, settings, tabCtx = null) {
   const messages = buildMessages(profile, descriptionText);
-  return settings.aiMethod === 'auto'
-    ? completeChatViaTab(messages, settings, tabCtx)
-    : completeChatDirect(messages, settings);
+  if (settings.aiMethod === 'auto') return completeChatViaTab(messages, settings, tabCtx);
+  if (settings.aiMethod === 'claude') return completeChatViaClaudeTab(messages, settings, tabCtx);
+  return completeChatDirect(messages, settings);
 }
 
 /** Direct-API connectivity check, same shape as `testConnection` in the

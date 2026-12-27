@@ -555,7 +555,7 @@ const AI_SETTINGS_FIELDS = ['apiKey', 'model', 'aiMethod'];
 const getAiSettings = () => ({
   apiKey: store.getSetting('ai_api_key', ''),
   model: store.getSetting('ai_model', 'gpt-4o-mini'),
-  aiMethod: store.getSetting('ai_method', 'api'), // 'api' | 'auto' (the user's own chat tab)
+  aiMethod: store.getSetting('ai_method', 'api'), // 'api' | 'auto' (the user's own ChatGPT tab) | 'claude' (the user's own Claude tab)
 });
 
 app.get('/api/admin/ai-settings', (_req, res) => {
@@ -883,7 +883,7 @@ async function handleAppRequest(installId, payload) {
   if (!payload.descriptionText) return { ok: false, error: 'no description was read from the page' };
 
   const settings = getAiSettings();
-  if (settings.aiMethod !== 'auto' && !settings.apiKey) {
+  if (settings.aiMethod !== 'auto' && settings.aiMethod !== 'claude' && !settings.apiKey) {
     return { ok: false, error: 'no ChatGPT API key is registered on this server yet -- set one from the bot app' };
   }
 

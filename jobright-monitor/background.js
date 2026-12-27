@@ -3320,6 +3320,307 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
 }
 
 // ---------------------------------------------------------------------------
+// Claude.ai, driven as a tab
+//
+// Same idea as the ChatGPT tab above, for a profile whose method is set to
+// "The extension's own Claude tab" instead: a claude.ai tab picks the model
+// asked for, types the prompt into the composer, sends it, waits for the
+// answer to finish streaming, and reads it back. Claude has no signed-in-key
+// concept at all (unlike ChatGPT's API key path) -- this is the only way this
+// app can ever talk to Claude.
+//
+// Selectors are Claude's current markup (data-testid / aria-label /
+// contenteditable), same best-effort spirit as CHATGPT_SEND_FN/POLL_FN: where
+// that markup has moved on, picking the model (or finding "New chat") is
+// skipped rather than failing the whole run, and only the composer + send
+// button + the reply itself are load-bearing.
+// ---------------------------------------------------------------------------
+
+const CLAUDE_URL = "https://claude.ai/new";
+const CLAUDE_TAB_PATTERNS = ["https://claude.ai/*"];
+
+async function findOrOpenClaudeTab() {
+  const tabs = await chrome.tabs.query({ url: CLAUDE_TAB_PATTERNS });
+  if (tabs.length) return tabs.find((t) => t.active) || tabs[0];
+  const tab = await chrome.tabs.create({ url: CLAUDE_URL, active: false });
+  await waitForTabLoad(tab.id);
+  return tab;
+}
+
+// Same reasoning as CHATGPT_BATCH_SIZE/CHATGPT_BATCH_KEY: 10 asks per chat,
+// then a fresh one, kept across restarts, forgotten if the chat itself goes
+// away. A separate key from ChatGPT's own batch state, since the two tabs
+// (and their counts) are entirely independent of each other.
+const CLAUDE_BATCH_SIZE = 10;
+const CLAUDE_BATCH_KEY = "claudeAutoBatch";
+
+async function nextClaudeBatchTab() {
+  const { [CLAUDE_BATCH_KEY]: batch = null } = await chrome.storage.local.get(CLAUDE_BATCH_KEY);
+  let tab = null;
+  if (batch?.tabId && batch.count < CLAUDE_BATCH_SIZE) {
+    try {
+      const candidate = await chrome.tabs.get(batch.tabId);
+      if (/^https:\/\/claude\.ai\//.test(candidate.url || "")) tab = candidate;
+    } catch {
+      // that tab is gone — a fresh one starts the count over, below
+    }
+  }
+
+  const fresh = !tab;
+  const count = fresh ? 0 : batch.count;
+  if (fresh) {
+    tab = await findOrOpenClaudeTab();
+    await chrome.tabs.update(tab.id, { url: CLAUDE_URL });
+    await waitForTabLoad(tab.id);
+  }
+
+  await chrome.storage.local.set({ [CLAUDE_BATCH_KEY]: { tabId: tab.id, count: count + 1 } });
+  return { tab, fresh };
+}
+
+async function CLAUDE_SEND_FN({ prompt, freshSession, modelLabel }) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  const qs = (sel) => document.querySelector(sel);
+  const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+  const firstMatch = (...finders) => {
+    for (const find of finders) {
+      try {
+        const el = find();
+        if (el) return el;
+      } catch {
+        // that way of recognizing it does not apply here — try the next
+      }
+    }
+    return null;
+  };
+
+  async function waitFor(check, message, perTimeoutMs) {
+    const until = Date.now() + perTimeoutMs;
+    while (Date.now() < until) {
+      const value = check();
+      if (value) return value;
+      await sleep(250);
+    }
+    throw new Error(message);
+  }
+
+  const findModelButton = () =>
+    firstMatch(
+      () => qs('[data-testid="model-selector-dropdown"]'),
+      () => qs('button[aria-haspopup="menu"][data-testid*="model" i]'),
+      () => qsa("button").find((b) => /\bclaude\b|\bsonnet\b|\bopus\b|\bhaiku\b/i.test(b.textContent || ""))
+    );
+
+  const findComposer = () =>
+    firstMatch(
+      () => qs('div[contenteditable="true"].ProseMirror'),
+      () => qs('[aria-label="Write your prompt to Claude"]'),
+      () => qs('div[contenteditable="true"]'),
+      () => qs('textarea[placeholder*="Talk to Claude" i], textarea[placeholder*="Message" i]')
+    );
+
+  const findSendButton = () =>
+    firstMatch(
+      () => qs('button[aria-label="Send Message"]'),
+      () => qs('button[aria-label*="send" i]'),
+      () => qs('form button[type="submit"]')
+    );
+
+  const findAssistantTurns = () =>
+    firstMatch(
+      () => (qsa('[data-testid="chat-message-content"]').length ? qsa('[data-testid="chat-message-content"]') : null),
+      () => (qsa(".font-claude-message").length ? qsa(".font-claude-message") : null)
+    ) || [];
+
+  try {
+    if (freshSession) {
+      try {
+        const newChatButton = await waitFor(
+          () =>
+            firstMatch(
+              () => qs('a[href="/new"]'),
+              () => qs('button[aria-label="New chat"]'),
+              () => qsa("a, button").find((b) => b.textContent.trim() === "New chat")
+            ),
+          "New chat control not found",
+          6000
+        );
+        newChatButton.click();
+        await sleep(500);
+      } catch {
+        // no New chat control found — carry on with whatever chat is already open
+      }
+    }
+
+    if (modelLabel) {
+      try {
+        const button = await waitFor(findModelButton, "model picker not found", 8000);
+        button.click();
+        const items = await waitFor(() => {
+          const list = qsa('[role="menuitem"], [role="menuitemradio"], [role="option"]');
+          return list.length ? list : null;
+        }, "model menu did not open", 4000);
+        const target = items.find((el) => el.textContent.trim().toLowerCase().includes(modelLabel.trim().toLowerCase()));
+        if (target) target.click();
+        else button.click(); // nothing matched the name given — close the menu, keep the current model
+        await sleep(300);
+      } catch {
+        // the picker was not where expected — carry on with whatever model is already set
+      }
+    }
+
+    const box = await waitFor(findComposer, "Claude's prompt box was not found on this tab", 10000);
+    box.focus();
+    document.execCommand("selectAll", false, null);
+    document.execCommand("delete", false, null);
+    const inserted = document.execCommand("insertText", false, prompt);
+    if (!inserted) {
+      box.textContent = prompt;
+      box.dispatchEvent(new InputEvent("input", { bubbles: true, inputType: "insertText", data: prompt }));
+    }
+    await sleep(200);
+
+    const sendButton = await waitFor(() => {
+      const b = findSendButton();
+      return b && !b.disabled ? b : null;
+    }, "the send button never became ready", 8000);
+    const turnsBefore = findAssistantTurns().length;
+    sendButton.click();
+
+    // Left on the page for CLAUDE_POLL_FN's later, separate calls to read —
+    // a plain property survives between them as long as the tab itself does.
+    window.__bidbotClaude = { turnsBefore, lastText: "", stableTicks: 0 };
+    return { ok: true };
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
+}
+
+// Same shape as CHATGPT_POLL_FN: one quick look, no internal wait, called
+// again every couple of seconds by askClaudeTab for as long as generation
+// takes.
+function CLAUDE_POLL_FN() {
+  const qs = (sel) => document.querySelector(sel);
+  const qsa = (sel) => Array.from(document.querySelectorAll(sel));
+  const firstMatch = (...finders) => {
+    for (const find of finders) {
+      try {
+        const el = find();
+        if (el) return el;
+      } catch {
+        // that way of recognizing it does not apply here — try the next
+      }
+    }
+    return null;
+  };
+
+  const findAssistantTurns = () =>
+    firstMatch(
+      () => (qsa('[data-testid="chat-message-content"]').length ? qsa('[data-testid="chat-message-content"]') : null),
+      () => (qsa(".font-claude-message").length ? qsa(".font-claude-message") : null)
+    ) || [];
+
+  // Claude marks the turn still being written with data-is-streaming="true"
+  // on its own container, where that markup is present; a visible "Stop
+  // response" control is the fallback where it is not.
+  const lastTurnIsStreaming = (lastTurn) => {
+    const streamingAttr = lastTurn?.closest('[data-is-streaming]')?.getAttribute("data-is-streaming");
+    return streamingAttr ? streamingAttr === "true" : !!firstMatch(() => qs('button[aria-label*="stop" i]'));
+  };
+
+  const findExplicitError = (lastTurn) =>
+    firstMatch(
+      () => qs('[role="alert"]')?.textContent?.trim() || null,
+      () => {
+        const m = /(something went wrong[^\n]{0,120}|an error occurred[^\n]{0,120}|network error[^\n]{0,120}|too many requests[^\n]{0,120}|message limit reached[^\n]{0,120})/i.exec(
+          (lastTurn?.closest('[data-testid]') || document.body).innerText || ""
+        );
+        return m ? m[0].trim() : null;
+      }
+    );
+
+  try {
+    const state = window.__bidbotClaude;
+    if (!state) return { error: "no generation was started in this tab" };
+
+    const turns = findAssistantTurns();
+    const lastTurn = turns.length > state.turnsBefore ? turns[turns.length - 1] : null;
+
+    const explicitError = findExplicitError(lastTurn);
+    if (explicitError) return { error: `Claude reported: ${explicitError}` };
+
+    if (!lastTurn) return { done: false }; // no reply has started yet — still not a failure
+
+    const stillGenerating = lastTurnIsStreaming(lastTurn);
+    const text = (lastTurn.innerText || "").trim();
+    if (!stillGenerating && text && text === state.lastText) {
+      state.stableTicks += 1;
+      if (state.stableTicks >= 2) return { done: true, text };
+    } else {
+      state.stableTicks = 0;
+    }
+    state.lastText = text;
+    return { done: false };
+  } catch (err) {
+    return { error: err?.message || String(err) };
+  }
+}
+
+// `batch: true` (resume generation) reuses the same chat for up to
+// CLAUDE_BATCH_SIZE asks before starting a fresh one (nextClaudeBatchTab);
+// `batch: false` (Test connection) always starts its own fresh one and
+// never touches that count.
+async function askClaudeTab(prompt, { modelLabel = "", timeoutMs = 120000, batch = false, signal } = {}) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  let tab;
+  let freshSession;
+  try {
+    if (batch) {
+      ({ tab, fresh: freshSession } = await nextClaudeBatchTab());
+    } else {
+      tab = await findOrOpenClaudeTab();
+      freshSession = true;
+      await chrome.tabs.update(tab.id, { url: CLAUDE_URL });
+      await waitForTabLoad(tab.id);
+    }
+  } catch (err) {
+    return { ok: false, error: `could not open Claude (${err?.message || err})` };
+  }
+
+  let sendResults;
+  try {
+    sendResults = await chrome.scripting.executeScript({
+      target: { tabId: tab.id },
+      func: CLAUDE_SEND_FN,
+      args: [{ prompt, freshSession, modelLabel }]
+    });
+  } catch (err) {
+    return { ok: false, error: `could not run in the Claude tab (${err?.message || err}) — is it open and loaded?` };
+  }
+  const sent = sendResults?.[0]?.result;
+  if (!sent) return { ok: false, error: "the Claude tab gave no answer" };
+  if (sent.error) return { ok: false, error: sent.error };
+
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    if (signal?.aborted) return { ok: false, stopped: true };
+    await sleep(2000);
+    if (signal?.aborted) return { ok: false, stopped: true };
+    let pollResults;
+    try {
+      pollResults = await chrome.scripting.executeScript({ target: { tabId: tab.id }, func: CLAUDE_POLL_FN });
+    } catch (err) {
+      return { ok: false, error: `could not check the Claude tab (${err?.message || err})` };
+    }
+    const poll = pollResults?.[0]?.result;
+    if (!poll) return { ok: false, error: "the Claude tab gave no answer" };
+    if (poll.error) return { ok: false, error: poll.error };
+    if (poll.done) return poll.text ? { ok: true, text: poll.text } : { ok: false, error: "Claude returned an empty answer" };
+  }
+  return { ok: false, error: `Claude did not finish answering within the ${Math.round(timeoutMs / 1000)}s safety limit` };
+}
+
+// ---------------------------------------------------------------------------
 // Resume generation
 //
 // Runs only for jobs /get-item said it does not have. Like the POSTs, this is
@@ -4979,19 +5280,29 @@ export async function handle(msg) {
     case "REMOVE_STYLE":
       return { ok: true, ...(await removeCustomStyle(msg.profileId, msg.name)) };
 
-    // Talks to OpenAI (or the user's own ChatGPT tab) directly — the
+    // Talks to OpenAI (or the user's own ChatGPT/Claude tab) directly — the
     // extension's own leg now, same as the real generate/save path.
     case "TEST_CONNECTION":
-      return msg.method === "auto"
-        ? await askChatGptTab(TEST_MESSAGE, {
-            sessionMode: msg.chatgptSession,
-            modelLabel: msg.chatgptModel,
-            timeoutMs: CHAT_TEST_TIMEOUT_MS,
-            batch: true
-          }).then((r) =>
-            r.ok ? { ok: true, reply: r.text, model: msg.chatgptModel || "chatgpt" } : { ok: false, error: r.error || "no answer from the ChatGPT tab" }
-          )
-        : await testConnection(msg.apiKey, msg.model);
+      if (msg.method === "auto") {
+        return await askChatGptTab(TEST_MESSAGE, {
+          sessionMode: msg.chatgptSession,
+          modelLabel: msg.chatgptModel,
+          timeoutMs: CHAT_TEST_TIMEOUT_MS,
+          batch: true
+        }).then((r) =>
+          r.ok ? { ok: true, reply: r.text, model: msg.chatgptModel || "chatgpt" } : { ok: false, error: r.error || "no answer from the ChatGPT tab" }
+        );
+      }
+      if (msg.method === "claude") {
+        return await askClaudeTab(TEST_MESSAGE, {
+          modelLabel: msg.chatgptModel,
+          timeoutMs: CHAT_TEST_TIMEOUT_MS,
+          batch: true
+        }).then((r) =>
+          r.ok ? { ok: true, reply: r.text, model: msg.chatgptModel || "claude" } : { ok: false, error: r.error || "no answer from the Claude tab" }
+        );
+      }
+      return await testConnection(msg.apiKey, msg.model);
 
     // The models the given key can use, asked of OpenAI and kept.
     case "LIST_MODELS":
@@ -5063,6 +5374,15 @@ export async function handle(msg) {
     case "CHATGPT_TAB_RUN":
       return askChatGptTab(msg.prompt, {
         sessionMode: msg.sessionMode,
+        modelLabel: msg.modelLabel,
+        timeoutMs: msg.timeoutMs,
+        batch: msg.batch
+      });
+
+    // Same wiring as CHATGPT_TAB_RUN above, for a profile whose method is
+    // "claude" instead — see askClaudeTab/completeChatViaClaudeTab.
+    case "CLAUDE_TAB_RUN":
+      return askClaudeTab(msg.prompt, {
         modelLabel: msg.modelLabel,
         timeoutMs: msg.timeoutMs,
         batch: msg.batch
