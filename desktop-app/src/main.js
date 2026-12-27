@@ -452,13 +452,9 @@ function createWindow() {
   // still visible (IsWindowVisible stays true; it isn't the same as
   // collapseToTray's win.hide()), just covered by whatever was just
   // activated, which reads to the person using it as the app vanishing.
-  // Re-calling setAlwaysOnTop with the same level Electron already has
-  // recorded turned out to be a no-op (no SetWindowPos, so no z-order
-  // change) -- moveTop() is what actually forces it back above whatever
-  // just took focus, within its own always-on-top band.
-  win.on("blur", () => {
-    if (win && settings.alwaysOnTop !== false) win.moveTop();
-  });
+  // reassertOnTop() (defined below, with startKeepOnTop) is what actually
+  // forces it back above whatever just took focus.
+  win.on("blur", () => reassertOnTop());
 
   // Kept on every virtual desktop (Windows' "Task View"), not only the one
   // it opened on — alwaysOnTop alone only keeps it above other windows on
@@ -521,14 +517,29 @@ const ANIM_MS = 220;
 // a page the bot is automating can keep pulling Windows' foreground privilege
 // back to its own browser tab for seconds at a stretch (typing an answer,
 // clicking through a multi-step form), which the single blur that started
-// that run never gets a second chance to react to. Polling moveTop() the
-// whole time the window is shown covers that -- cheap enough (it is a no-op
-// z-order check when already on top) to just leave running.
+// that run never gets a second chance to react to. Polling the whole time
+// the window is shown covers that.
+//
+// moveTop() alone (confirmed live) was not enough either: another window can
+// still end up drawn above an always-on-top Electron window on Windows, and
+// moveTop() only reorders within whatever z-band the window manager already
+// has it in -- it does not re-send the topmost flag itself. Dropping
+// setAlwaysOnTop(false) then re-setting it true forces Electron to actually
+// re-issue the SetWindowPos(HWND_TOPMOST) call (setAlwaysOnTop with the same
+// value it already has recorded is a no-op, same issue as the single
+// blur-triggered call before this), which is what reliably wins back the
+// top spot.
 let keepOnTopTimer = null;
+function reassertOnTop() {
+  if (!win || settings.alwaysOnTop === false) return;
+  win.setAlwaysOnTop(false);
+  win.setAlwaysOnTop(true, "screen-saver");
+  win.moveTop();
+}
 function startKeepOnTop() {
   clearInterval(keepOnTopTimer);
   keepOnTopTimer = setInterval(() => {
-    if (win && shown && settings.alwaysOnTop !== false) win.moveTop();
+    if (shown) reassertOnTop();
   }, 500);
 }
 function stopKeepOnTop() {
