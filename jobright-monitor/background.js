@@ -3324,7 +3324,7 @@ async function captureChatGptAttachments(tabId) {
   return results?.[0]?.result?.files || [];
 }
 
-async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false, signal } = {}) {
+async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeoutMs = 120000, batch = false, signal, instructions = "" } = {}) {
   let tab;
   let freshSession;
   try {
@@ -3345,6 +3345,16 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
     return { ok: false, error: `could not open ChatGPT (${err?.message || err})` };
   }
 
+  // `instructions` (the profile's own prompt/master-resume preamble) is only
+  // typed once per chat -- on the message that actually starts it (a fresh
+  // batch tab every CHATGPT_BATCH_SIZE asks, see nextChatGptBatchTab, or any
+  // explicit sessionMode pick, which always lands on a new chat above).
+  // Every later ask in that same chat sends only `prompt` itself (the job
+  // description): ChatGPT already has the instructions from turn one, and
+  // re-typing them every time would only cost tokens and time for nothing a
+  // continuing conversation needs repeated.
+  const textToSend = instructions && freshSession ? `${instructions}\n\n${prompt}` : prompt;
+
   let sendResults;
   try {
     sendResults = await chrome.scripting.executeScript({
@@ -3354,7 +3364,7 @@ async function askChatGptTab(prompt, { sessionMode = "", modelLabel = "", timeou
       // batch is continuing, it is not there to find, so asking for it would
       // only cost a few seconds finding out. The model is still picked every
       // time: ChatGPT's own model picker stays reachable mid-conversation.
-      args: [{ prompt, sessionMode: freshSession ? sessionMode : "", modelLabel }]
+      args: [{ prompt: textToSend, sessionMode: freshSession ? sessionMode : "", modelLabel }]
     });
   } catch (err) {
     return { ok: false, error: `could not run in the ChatGPT tab (${err?.message || err}) — is it open and loaded?` };
@@ -5233,6 +5243,7 @@ export async function handle(msg) {
     // itself is unchanged; this is just the message wiring for it.
     case "CHATGPT_TAB_RUN":
       return askChatGptTab(msg.prompt, {
+        instructions: msg.instructions,
         sessionMode: msg.sessionMode,
         modelLabel: msg.modelLabel,
         timeoutMs: msg.timeoutMs,

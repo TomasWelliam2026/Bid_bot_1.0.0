@@ -104,9 +104,25 @@ async function completeChatDirect(messages, { apiKey, model }) {
  *  -- see jobright-monitor/bridge.js/background.js's own CHATGPT_TAB_RUN
  *  case, already wired to answer this). */
 async function completeChatViaTab(messages, settings, { makeAppRequest }) {
-  const prompt = messages.map((m) => m.content).join('\n\n');
+  // Split, not joined into one string: buildMessages' system message (the
+  // profile's own prompt plus, when carried, its master resume) only needs
+  // typing once per chat -- the extension's own askChatGptTab only sends it
+  // on the message that actually starts a new one (a fresh batch tab every
+  // 10 asks, or an explicit new session), and sends just the job description
+  // on every other ask in that same chat. See askChatGptTab/
+  // nextChatGptBatchTab in jobright-monitor/background.js.
+  const instructions = messages.find((m) => m.role === 'system')?.content || '';
+  const prompt = messages.find((m) => m.role === 'user')?.content || '';
   const reply = await makeAppRequest(
-    { type: 'CHATGPT_TAB_RUN', prompt, sessionMode: settings.chatgptSession, modelLabel: settings.model, timeoutMs: FETCH_TIMEOUT_MS, batch: true },
+    {
+      type: 'CHATGPT_TAB_RUN',
+      instructions,
+      prompt,
+      sessionMode: settings.chatgptSession,
+      modelLabel: settings.model,
+      timeoutMs: FETCH_TIMEOUT_MS,
+      batch: true,
+    },
     { timeoutMs: FETCH_TIMEOUT_MS + 5000 },
   );
   if (reply?.stopped) throw new Error('generation was stopped');
