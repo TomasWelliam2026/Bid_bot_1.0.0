@@ -30,11 +30,21 @@ const LABEL = {
 function fileBase(kind, company, profile) {
   if (kind === 'job_des') return `${safeName(company, 'unknown company')}_description`;
   const applicant = safeName(profile, 'unassigned');
-  return kind === 'resume' ? applicant : `${applicant}_cover_letter`;
+  if (kind === 'resume') return applicant;
+  if (kind === 'cover') return `${applicant}_cover_letter`;
+  // generated_docx/generated_pdf -- the file ChatGPT itself produced, not one
+  // this app rendered from a template (see the block below) -- named the same
+  // way as everything else here: by the applicant, since it is their resume,
+  // just not one this app built from structured data.
+  return `${applicant}_chatgpt_file`;
 }
 
-/** Every column of the record that holds a path, the .docx included. */
-export const FILED_KINDS = [...KINDS, 'resume_docx'];
+/** Every column of the record that holds a path -- the resume's own .docx
+ *  (rendered from the same structured data as resume_path), and, when
+ *  ChatGPT generated a file of its own, that file and its PDF twin
+ *  (convertDocxToPdf below) -- tracked and managed (served, deleted) the
+ *  same way as everything else a record files, not just left on disk. */
+export const FILED_KINDS = [...KINDS, 'resume_docx', 'generated_docx', 'generated_pdf'];
 
 /**
  * Local calendar date -- the archive is browsed by day, so not UTC. A caller
@@ -158,53 +168,54 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
     }
   }
 
-  // Files ChatGPT generated itself (its own code-interpreter tool producing a
-  // downloadable .docx, say) rather than this app rendering one from
+  // A file ChatGPT generated itself (its own code-interpreter tool producing
+  // a downloadable .docx, say) rather than this app rendering one from
   // structured data -- see captureChatGptAttachments in
-  // jobright-monitor/background.js. Saved as-is, and converted to a PDF
-  // alongside it (not rendered from a template, since there is no
-  // structured source here -- just the finished document ChatGPT already
-  // built). A conversion failure still leaves the real .docx filed; it
-  // just has no PDF twin.
+  // jobright-monitor/background.js. Tracked the same way resume/resume_docx
+  // are -- one file per record, saved as-is plus a converted PDF twin (most
+  // places that take a resume still want a PDF, and there's no structured
+  // source to render from a template here, just the finished document).
+  // Only the first is kept if more than one came back: this app, like
+  // everywhere else in this file, files one resume per record.
   if (generatedFiles.length) {
-    written.generated = [];
-    for (const [i, file] of generatedFiles.entries()) {
-      const buf = Buffer.from(file.base64, 'base64');
-      const base = safeName(
-        String(file.name || '').replace(/\.[^./\\]+$/, ''),
-        `${fileBase('resume', company, profile)}_chatgpt_${i + 1}`,
-      );
-      const docxFile = path.join(dir, `${base}.docx`);
-      if (await exists(docxFile)) {
-        console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
-      } else {
-        await fs.writeFile(docxFile, buf);
-      }
-      const entry = { docx: docxFile };
+    if (generatedFiles.length > 1) {
+      console.warn(`[generated] ${generatedFiles.length} files arrived for this record -- keeping only the first`);
+    }
+    const buf = Buffer.from(generatedFiles[0].base64, 'base64');
+    const base = fileBase('generated', company, profile);
 
-      const pdfFile = path.join(dir, `${base}.pdf`);
-      if (await exists(pdfFile)) {
-        entry.pdf = pdfFile;
-      } else {
-        try {
-          const { pdf, lost } = await convertDocxToPdf(buf, {
-            title: 'Resume',
-            subtitle: [company, jobTitle].filter(Boolean).join(' - '),
-            url: jobUrl || '',
-          });
-          await fs.writeFile(pdfFile, pdf);
-          entry.pdf = pdfFile;
-          if (lost) {
-            console.warn(
-              `[pdf] ${base}: ${lost} character(s) the built-in font cannot draw were replaced ` +
-                '— set PDF_FONT to a Unicode .ttf to keep them',
-            );
-          }
-        } catch (error) {
-          console.warn(`[pdf] could not convert ${base}.docx to PDF: ${error.message}`);
+    const docxFile = path.join(dir, `${base}.docx`);
+    if (await exists(docxFile)) {
+      console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
+    } else {
+      await fs.writeFile(docxFile, buf);
+    }
+    written.generated_docx = docxFile;
+    stats.generated_docx = { ext: 'docx' };
+
+    const pdfFile = path.join(dir, `${base}.pdf`);
+    if (await exists(pdfFile)) {
+      written.generated_pdf = pdfFile;
+      stats.generated_pdf = { ext: 'pdf', kept: true };
+    } else {
+      try {
+        const { pdf, pages: pageCount, lost } = await convertDocxToPdf(buf, {
+          title: 'Resume',
+          subtitle: [company, jobTitle].filter(Boolean).join(' - '),
+          url: jobUrl || '',
+        });
+        await fs.writeFile(pdfFile, pdf);
+        written.generated_pdf = pdfFile;
+        stats.generated_pdf = { pages: pageCount, lost, ext: 'pdf' };
+        if (lost) {
+          console.warn(
+            `[pdf] ${base}: ${lost} character(s) the built-in font cannot draw were replaced ` +
+              '— set PDF_FONT to a Unicode .ttf to keep them',
+          );
         }
+      } catch (error) {
+        console.warn(`[pdf] could not convert ${base}.docx to PDF: ${error.message}`);
       }
-      written.generated.push(entry);
     }
   }
 

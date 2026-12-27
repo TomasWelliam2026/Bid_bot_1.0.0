@@ -106,6 +106,8 @@ export class Store {
         cover_path    TEXT,
         resume_path   TEXT,
         resume_docx_path TEXT,
+        generated_docx_path TEXT,
+        generated_pdf_path TEXT,
         error         TEXT,
         created_at    TEXT NOT NULL,
         decided_at    TEXT,
@@ -196,6 +198,12 @@ export class Store {
     this.addColumn('sent_at', 'TEXT');
     this.addColumn('resume_docx_path', 'TEXT');
     this.addColumn('ats_score', 'TEXT');
+    // A file ChatGPT generated itself for a resume (its own code-interpreter
+    // tool, say), plus its converted PDF -- see storage.js's storeSubmission
+    // and jobright-monitor/background.js's captureChatGptAttachments. Tracked
+    // the same way resume_docx_path is: one file per record.
+    this.addColumn('generated_docx_path', 'TEXT');
+    this.addColumn('generated_pdf_path', 'TEXT');
 
     this.addColumn('user_id', 'INTEGER');
     this.db.exec('CREATE INDEX IF NOT EXISTS records_user ON records (user_id)');
@@ -392,7 +400,8 @@ export class Store {
       .prepare(
         `UPDATE records
             SET status = 'saved', dir_path = ?, job_des_path = ?, cover_path = ?, resume_path = ?,
-                resume_docx_path = ?, error = NULL, decided_at = ?
+                resume_docx_path = ?, generated_docx_path = ?, generated_pdf_path = ?,
+                error = NULL, decided_at = ?
           WHERE id = ?`,
       )
       .run(
@@ -401,6 +410,8 @@ export class Store {
         files.cover || null,
         files.resume || null,
         files.resume_docx || null,
+        files.generated_docx || null,
+        files.generated_pdf || null,
         new Date().toISOString(),
         id,
       );

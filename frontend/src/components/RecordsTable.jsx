@@ -8,11 +8,16 @@ const COLUMN_COUNT = 10;
 
 // The .docx is written beside the resume PDF and deleted with it, but it is not
 // offered here: the PDF is the copy to read, and a second link to the same
-// document on every row is a column of noise.
+// document on every row is a column of noise. Same for generated_docx below --
+// generated_pdf is the copy to read.
 const KINDS = [
   ['job_des', 'Description'],
   ['cover', 'Cover'],
   ['resume', 'Resume'],
+  // Only present when ChatGPT itself generated a file for this resume (its
+  // own code-interpreter tool, say) rather than this app rendering one --
+  // see storage.js's storeSubmission. Most records have none.
+  ['generated_pdf', 'ChatGPT file'],
 ];
 
 const when = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
@@ -27,6 +32,7 @@ const hasFiles = (record) => KINDS.some(([kind]) => record[`${kind}_path`]);
 const PROFILE_KINDS = new Map([
   ['resume', ['resume', 'resume']],
   ['cover', ['cover', 'cover letter']],
+  ['generated_pdf', ['ChatGPT file', 'ChatGPT-generated file']],
 ]);
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
