@@ -593,6 +593,17 @@ function animate(from, to, opFrom, opTo, done) {
   step();
 }
 
+// Gate on `shown`, not win.isVisible(): win.show() happens synchronously at
+// the very start of expandFromTray(), well before the fold/unfold animation
+// finishes, so isVisible() reads true for the whole ~220ms a collapse is
+// still animating toward hidden -- a guard against win.isVisible() would
+// wrongly no-op a tray click that arrives in that window (confirmed live:
+// it left the window stuck fully off-screen, `shown` permanently false,
+// because the very call that should have taken over and re-shown it
+// no-op'd instead). `shown` is set synchronously by each of these two
+// functions, so it can never itself be stale mid-click the way the OS
+// state can. The watchdog below (reconcileVisibility) is what actually
+// protects against `shown` and the OS state disagreeing after the fact.
 function expandFromTray() {
   if (!win || shown) return;
   if (win.isMaximized()) win.unmaximize();
@@ -620,6 +631,30 @@ function collapseToTray() {
     if (win && !shown) { win.hide(); win.setOpacity(1); }
   });
 }
+
+// Belt-and-suspenders against the class of bug above: no matter how a
+// mismatch between `shown` and the window's actual on-screen state comes
+// about (a rapid-fire sequence of clicks was one concrete way, confirmed
+// live, but the point of this is to not depend on having found every way),
+// this notices and corrects it within a second, rather than leaving the
+// window permanently stuck -- invisible-but-marked-shown, or
+// visible-off-screen-but-marked-hidden -- until the app is restarted.
+function reconcileVisibility() {
+  if (!win || win.isDestroyed() || animating) return;
+  if (shown) {
+    if (!win.isVisible() || win.getOpacity() < 0.99) {
+      const { width, height } = win.getBounds();
+      const a = anchorFor({ width, height });
+      win.setBounds({ x: a.x, y: a.y, width, height });
+      win.setOpacity(1);
+      if (!win.isVisible()) win.show();
+    }
+  } else if (win.isVisible()) {
+    win.hide();
+    win.setOpacity(1);
+  }
+}
+setInterval(reconcileVisibility, 500);
 
 // Restored to a plain show/hide toggle: the × (win:close, below) still
 // folds it away too, but the tray icon doing the same thing when the window
