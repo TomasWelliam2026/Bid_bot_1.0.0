@@ -3626,13 +3626,25 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
     // resume -- there is nothing to build a page from, and nothing actually
     // wrong to report, so this is not the failure the empty catch below is.
     if (genReply.files?.length) {
+      // ChatGPT can also generate a separately named cover letter file in the
+      // same reply (confirmed live, e.g. "..._Cover_Letter.pdf") alongside
+      // the resume's own file(s) -- storeSubmission on the backend already
+      // splits and files them separately by that same name check. The
+      // warning here should say so rather than always claiming there is no
+      // cover letter, which stopped being true once a profile's prompt asks
+      // ChatGPT for one.
+      const hasCover = genReply.files.some((f) => /cover/i.test(f.name || ""));
       return {
         ok: true,
         html: null,
         coverletter: null,
         data: null,
         raw: text,
-        warnings: ["ChatGPT generated the resume as a file directly (not the usual JSON) — filing that file as-is, with no cover letter."],
+        warnings: [
+          hasCover
+            ? "ChatGPT generated the resume and cover letter as files directly (not the usual JSON) — filing them as-is."
+            : "ChatGPT generated the resume as a file directly (not the usual JSON) — filing that file as-is, with no cover letter."
+        ],
         model: genReply.model,
         files: genReply.files
       };

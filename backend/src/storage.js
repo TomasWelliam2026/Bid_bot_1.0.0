@@ -32,19 +32,29 @@ function fileBase(kind, company, profile) {
   const applicant = safeName(profile, 'unassigned');
   if (kind === 'resume') return applicant;
   if (kind === 'cover') return `${applicant}_cover_letter`;
-  // generated_docx/generated_pdf -- the file ChatGPT itself produced, not one
-  // this app rendered from a template (see the block below) -- named the same
-  // way as everything else here: by the applicant, since it is their resume,
-  // just not one this app built from structured data.
+  // generated_docx/generated_pdf and generated_cover_docx/generated_cover_pdf
+  // -- files ChatGPT itself produced, not ones this app rendered from a
+  // template (see the block below) -- named the same way as everything else
+  // here: by the applicant, since they are theirs, just not built by this
+  // app from structured data.
+  if (kind === 'generated_cover') return `${applicant}_chatgpt_cover_letter`;
   return `${applicant}_chatgpt_file`;
 }
 
 /** Every column of the record that holds a path -- the resume's own .docx
  *  (rendered from the same structured data as resume_path), and, when
  *  ChatGPT generated a file of its own, that file and its PDF twin
- *  (convertDocxToPdf below) -- tracked and managed (served, deleted) the
- *  same way as everything else a record files, not just left on disk. */
-export const FILED_KINDS = [...KINDS, 'resume_docx', 'generated_docx', 'generated_pdf'];
+ *  (convertDocxToPdf below), plus a cover letter ChatGPT generated as its
+ *  own separate file the same way -- tracked and managed (served, deleted)
+ *  the same way as everything else a record files, not just left on disk. */
+export const FILED_KINDS = [
+  ...KINDS,
+  'resume_docx',
+  'generated_docx',
+  'generated_pdf',
+  'generated_cover_docx',
+  'generated_cover_pdf',
+];
 
 /**
  * Local calendar date -- the archive is browsed by day, so not UTC. A caller
@@ -168,31 +178,44 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
     }
   }
 
-  // A file (or pair of files) ChatGPT generated itself -- its own
-  // code-interpreter/canvas tool producing a downloadable .docx and/or .pdf
-  // directly -- rather than this app rendering one from structured data. See
-  // captureChatGptAttachments in jobright-monitor/background.js: it hands
-  // back every file from ChatGPT's own reply, by its own real name, not just
-  // one. Tracked the same way resume/resume_docx are -- one .docx and one
-  // .pdf per record, saved as-is. Only the first of each extension is kept
-  // if more than one came back: this app, like everywhere else in this file,
-  // files one resume per record. When ChatGPT only produced the .docx (the
-  // original, more common case), a .pdf twin is still rendered from it by
-  // conversion -- most places that take a resume still want a PDF, and
-  // there's no structured source to render from a template here, just the
-  // finished document.
+  // Files ChatGPT generated itself -- its own code-interpreter/canvas tool
+  // producing downloadable .docx/.pdf files directly -- rather than this app
+  // rendering them from structured data. See captureChatGptAttachments in
+  // jobright-monitor/background.js: it hands back every file from ChatGPT's
+  // own reply, by its own real name, not just one. Confirmed live: ChatGPT
+  // can generate a resume .docx + .pdf pair AND a separately named cover
+  // letter file (e.g. "..._Cover_Letter.pdf") in the same reply -- split out
+  // by filename (anything with "cover" in it) before filing each set, so the
+  // cover letter isn't silently dropped as a second, unwanted resume file.
   if (generatedFiles.length) {
-    const byExt = (ext) => generatedFiles.filter((f) => (f.name || '').toLowerCase().endsWith(`.${ext}`));
+    const isCover = (f) => /cover/i.test(f.name || '');
+    await fileGeneratedDocument(generatedFiles.filter((f) => !isCover(f)), 'generated', 'Resume');
+    await fileGeneratedDocument(generatedFiles.filter(isCover), 'generated_cover', 'Cover letter');
+  }
+
+  // Both of these: the resume ChatGPT generated directly, and -- separately
+  // -- a cover letter it generated directly, are filed the same way: one
+  // .docx and one .pdf, saved as-is. Only the first of each extension is
+  // kept if more than one came back for the same document -- this app, like
+  // everywhere else in this file, files one resume (and one cover letter)
+  // per record. When ChatGPT only produced the .docx, a .pdf twin is still
+  // rendered from it by conversion -- most places that take a resume (or
+  // cover letter) still want a PDF, and there's no structured source to
+  // render from a template here, just the finished document.
+  async function fileGeneratedDocument(files, kind, label) {
+    if (!files.length) return;
+    const byExt = (ext) => files.filter((f) => (f.name || '').toLowerCase().endsWith(`.${ext}`));
     const docxFiles = byExt('docx');
     const pdfFiles = byExt('pdf');
-    const extra = generatedFiles.length - docxFiles.length - pdfFiles.length;
+    const extra = files.length - docxFiles.length - pdfFiles.length;
     if (docxFiles.length > 1 || pdfFiles.length > 1 || extra > 0) {
       console.warn(
-        `[generated] ${generatedFiles.length} files arrived for this record ` +
-          `(${docxFiles.length} .docx, ${pdfFiles.length} .pdf, ${extra} other) -- keeping only the first of each`,
+        `[${kind}] ${files.length} files arrived for this record ` +
+          `(${docxFiles.length} .docx, ${pdfFiles.length} .pdf, ${extra} other) -- keeping only the first of each ` +
+          `-- names: ${files.map((f) => f.name).join(', ')}`,
       );
     }
-    const base = fileBase('generated', company, profile);
+    const base = fileBase(kind, company, profile);
 
     if (docxFiles.length) {
       const docxFile = path.join(dir, `${base}.docx`);
@@ -201,29 +224,29 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
       } else {
         await fs.writeFile(docxFile, Buffer.from(docxFiles[0].base64, 'base64'));
       }
-      written.generated_docx = docxFile;
-      stats.generated_docx = { ext: 'docx' };
+      written[`${kind}_docx`] = docxFile;
+      stats[`${kind}_docx`] = { ext: 'docx' };
     }
 
     const pdfFile = path.join(dir, `${base}.pdf`);
     if (await exists(pdfFile)) {
-      written.generated_pdf = pdfFile;
-      stats.generated_pdf = { ext: 'pdf', kept: true };
+      written[`${kind}_pdf`] = pdfFile;
+      stats[`${kind}_pdf`] = { ext: 'pdf', kept: true };
     } else if (pdfFiles.length) {
       // ChatGPT generated the PDF itself -- filed as-is, no conversion needed.
       await fs.writeFile(pdfFile, Buffer.from(pdfFiles[0].base64, 'base64'));
-      written.generated_pdf = pdfFile;
-      stats.generated_pdf = { ext: 'pdf' };
+      written[`${kind}_pdf`] = pdfFile;
+      stats[`${kind}_pdf`] = { ext: 'pdf' };
     } else if (docxFiles.length) {
       try {
         const { pdf, pages: pageCount, lost } = await convertDocxToPdf(Buffer.from(docxFiles[0].base64, 'base64'), {
-          title: 'Resume',
+          title: label,
           subtitle: [company, jobTitle].filter(Boolean).join(' - '),
           url: jobUrl || '',
         });
         await fs.writeFile(pdfFile, pdf);
-        written.generated_pdf = pdfFile;
-        stats.generated_pdf = { pages: pageCount, lost, ext: 'pdf' };
+        written[`${kind}_pdf`] = pdfFile;
+        stats[`${kind}_pdf`] = { pages: pageCount, lost, ext: 'pdf' };
         if (lost) {
           console.warn(
             `[pdf] ${base}: ${lost} character(s) the built-in font cannot draw were replaced ` +

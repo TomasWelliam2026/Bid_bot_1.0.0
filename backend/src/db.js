@@ -108,6 +108,8 @@ export class Store {
         resume_docx_path TEXT,
         generated_docx_path TEXT,
         generated_pdf_path TEXT,
+        generated_cover_docx_path TEXT,
+        generated_cover_pdf_path TEXT,
         error         TEXT,
         created_at    TEXT NOT NULL,
         decided_at    TEXT,
@@ -204,6 +206,11 @@ export class Store {
     // the same way resume_docx_path is: one file per record.
     this.addColumn('generated_docx_path', 'TEXT');
     this.addColumn('generated_pdf_path', 'TEXT');
+    // A cover letter ChatGPT generated itself as its own separate file in the
+    // same reply as the resume (confirmed live, named distinctly from it --
+    // see storeSubmission's isCover check), tracked the same way.
+    this.addColumn('generated_cover_docx_path', 'TEXT');
+    this.addColumn('generated_cover_pdf_path', 'TEXT');
 
     this.addColumn('user_id', 'INTEGER');
     this.db.exec('CREATE INDEX IF NOT EXISTS records_user ON records (user_id)');
@@ -401,6 +408,7 @@ export class Store {
         `UPDATE records
             SET status = 'saved', dir_path = ?, job_des_path = ?, cover_path = ?, resume_path = ?,
                 resume_docx_path = ?, generated_docx_path = ?, generated_pdf_path = ?,
+                generated_cover_docx_path = ?, generated_cover_pdf_path = ?,
                 error = NULL, decided_at = ?
           WHERE id = ?`,
       )
@@ -412,6 +420,8 @@ export class Store {
         files.resume_docx || null,
         files.generated_docx || null,
         files.generated_pdf || null,
+        files.generated_cover_docx || null,
+        files.generated_cover_pdf || null,
         new Date().toISOString(),
         id,
       );

@@ -8,8 +8,8 @@ const COLUMN_COUNT = 10;
 
 // The .docx is written beside the resume PDF and deleted with it, but it is not
 // offered here: the PDF is the copy to read, and a second link to the same
-// document on every row is a column of noise. Same for generated_docx below --
-// generated_pdf is the copy to read.
+// document on every row is a column of noise. Same for generated_docx/
+// generated_cover_docx below -- the PDF is the copy to read.
 const KINDS = [
   ['job_des', 'Description'],
   ['cover', 'Cover'],
@@ -18,6 +18,10 @@ const KINDS = [
   // own code-interpreter tool, say) rather than this app rendering one --
   // see storage.js's storeSubmission. Most records have none.
   ['generated_pdf', 'ChatGPT file'],
+  // Same, but for a cover letter ChatGPT generated as its own separate file
+  // in the same reply -- distinct from `cover` above, which is this app's
+  // own rendered cover letter from the JSON contract.
+  ['generated_cover_pdf', 'ChatGPT cover'],
 ];
 
 const when = (iso) => (iso ? new Date(iso).toLocaleDateString() : '');
@@ -33,6 +37,7 @@ const PROFILE_KINDS = new Map([
   ['resume', ['resume', 'resume']],
   ['cover', ['cover', 'cover letter']],
   ['generated_pdf', ['ChatGPT file', 'ChatGPT-generated file']],
+  ['generated_cover_pdf', ['ChatGPT cover', 'ChatGPT-generated cover letter']],
 ]);
 
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;

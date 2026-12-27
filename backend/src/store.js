@@ -217,6 +217,8 @@ export class Store {
       resume_docx_path: null,
       generated_docx_path: null,
       generated_pdf_path: null,
+      generated_cover_docx_path: null,
+      generated_cover_pdf_path: null,
       error: null,
       created_at: at,
       decided_at: null,
@@ -266,6 +268,8 @@ export class Store {
       resume_docx_path: files.resume_docx || null,
       generated_docx_path: files.generated_docx || null,
       generated_pdf_path: files.generated_pdf || null,
+      generated_cover_docx_path: files.generated_cover_docx || null,
+      generated_cover_pdf_path: files.generated_cover_pdf || null,
       error: null,
       decided_at: new Date().toISOString(),
     });
