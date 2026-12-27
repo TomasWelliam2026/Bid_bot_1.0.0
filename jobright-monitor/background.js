@@ -3324,7 +3324,10 @@ async function captureChatGptAttachments(tabId) {
         const turnEls = qsa("[data-turn-key]");
         const scope = turnEls[turnEls.length - 1] || null;
         if (!scope) return { files: [] };
-        const cards = Array.from(scope.querySelectorAll('button[aria-label^="Open preview of "]'))
+
+        // The single-file "canvas" card (e.g. a "Resume ready" reply):
+        // aria-labeled buttons give both the filename and the one to click.
+        const canvasCards = Array.from(scope.querySelectorAll('button[aria-label^="Open preview of "]'))
           .map((preview) => {
             const name = (preview.getAttribute("aria-label") || "").replace(/^Open preview of /, "").trim();
             let card = preview.parentElement;
@@ -3333,6 +3336,26 @@ async function captureChatGptAttachments(tabId) {
             return button ? { name, button } : null;
           })
           .filter(Boolean);
+
+        // A bundled reply listing several files at once (e.g. "resume +
+        // cover letter + structured data" together): confirmed live, each
+        // file's own "Download" button carries no aria-label at all, and
+        // its immediate parent is the one element scoped to just that file
+        // -- "{filename}{description}Download", with no whitespace between
+        // them in textContent, hence matching straight through to a known
+        // extension rather than relying on a word boundary. Skipped for any
+        // button already claimed by the canvas-card pass above.
+        const claimed = new Set(canvasCards.map((c) => c.button));
+        const EXT_RE = /^([\w.-]+?\.(?:docx|doc|pdf|json|csv|xlsx|txt|zip))/i;
+        const bundleCards = Array.from(scope.querySelectorAll("button"))
+          .filter((b) => !claimed.has(b) && !b.getAttribute("aria-label") && (b.textContent || "").trim().toLowerCase() === "download")
+          .map((button) => {
+            const m = EXT_RE.exec((button.parentElement?.textContent || "").trim());
+            return m ? { name: m[1], button } : null;
+          })
+          .filter(Boolean);
+
+        const cards = [...canvasCards, ...bundleCards];
         if (!cards.length) return { files: [] };
 
         const captured = [];
