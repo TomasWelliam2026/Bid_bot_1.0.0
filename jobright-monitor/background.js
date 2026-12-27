@@ -3558,6 +3558,25 @@ async function generateResume(profile, detail, signal, onStage = () => {}) {
   try {
     parsed = parseModelAnswer(text);
   } catch (err) {
+    // Confirmed live: a profile's own prompt can get ChatGPT to answer by
+    // generating the resume as a downloadable file directly (a "Resume
+    // ready" canvas reply, plain prose describing the attached .docx, no
+    // JSON at all) instead of this app's usual structured-JSON contract.
+    // When that happens the file genReply.files already carries IS the
+    // resume -- there is nothing to build a page from, and nothing actually
+    // wrong to report, so this is not the failure the empty catch below is.
+    if (genReply.files?.length) {
+      return {
+        ok: true,
+        html: null,
+        coverletter: null,
+        data: null,
+        raw: text,
+        warnings: ["ChatGPT generated the resume as a file directly (not the usual JSON) — filing that file as-is, with no cover letter."],
+        model: genReply.model,
+        files: genReply.files
+      };
+    }
     // Keep the raw answer on the result so a malformed reply can be read in
     // the panel instead of only being described.
     return { ok: false, error: err.message, raw: text };
