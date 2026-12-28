@@ -1855,20 +1855,48 @@ async function drain() {
 // rather than stored half-done, which also means /get-item still reports it
 // missing on that tab, so the next run picks it up and tries again.
 // `{ stopped: true }` when Stop cut it short, with nothing counted.
-async function buildFor(job, detail, profile, signal) {
-  const onStage = (stage) => setStage(job, stage, profile.name);
-  const resume = await generateResume(profile, detail, signal, onStage);
-  if (resume.stopped) return { stopped: true };
+// Two overlapping buildFor() calls for the same profile both drive the same
+// ChatGPT tab/composer at once -- confirmed live: Manual Generate clicked
+// again (believing the first click never got anywhere, e.g. while the
+// broadcast desync below made it look permanently stuck when it was not)
+// fired a second, fully independent askChatGptTab() against the same tab
+// while the first was still mid-poll. Both read and write the one page-level
+// `window.__bidbotChatgpt` CHATGPT_POLL_FN relies on, and both click the same
+// composer/send button -- one of the four overlapping attempts from a single
+// real session came back "the send button never became ready", and others
+// never resolved at all, racing each other instead of failing cleanly. A
+// profile already being built for is refused outright instead of raced
+// against, so a second click gets an immediate, honest answer rather than
+// silently corrupting the first attempt's state.
+const busyProfiles = new Set();
 
-  const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
-  if (resume.ok) {
-    onStage("saving");
-    result.save = await saveJob(job, detail, resume, signal, profile.name);
-    if (result.save.stopped) return { stopped: true };
-    generatedCount++;
-    if (result.save.ok) savedCount++;
+async function buildFor(job, detail, profile, signal) {
+  if (busyProfiles.has(profile.id)) {
+    return {
+      profileId: profile.id,
+      profileName: profile.name,
+      resume: { ok: false, error: "already generating a resume for this profile — wait for that to finish (or Force Stop it) before trying again" },
+      save: null
+    };
   }
-  return result;
+  busyProfiles.add(profile.id);
+  try {
+    const onStage = (stage) => setStage(job, stage, profile.name);
+    const resume = await generateResume(profile, detail, signal, onStage);
+    if (resume.stopped) return { stopped: true };
+
+    const result = { profileId: profile.id, profileName: profile.name, resume, save: null };
+    if (resume.ok) {
+      onStage("saving");
+      result.save = await saveJob(job, detail, resume, signal, profile.name);
+      if (result.save.stopped) return { stopped: true };
+      generatedCount++;
+      if (result.save.ok) savedCount++;
+    }
+    return result;
+  } finally {
+    busyProfiles.delete(profile.id);
+  }
 }
 
 // POSTs one job to the local collector. Never throws: a save failure is a
