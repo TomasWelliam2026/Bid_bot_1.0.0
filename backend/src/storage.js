@@ -215,10 +215,19 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
           `-- names: ${files.map((f) => f.name).join(', ')}`,
       );
     }
-    const base = fileBase(kind, company, profile);
+    // Named after ChatGPT's own filename for this document, not this app's
+    // usual `${applicant}_...` scheme -- the user asked for the archive to
+    // keep exactly what ChatGPT called the file. Only sanitized for
+    // filesystem safety (safeName), never renamed otherwise. The .docx and
+    // .pdf ChatGPT hands back for the same document don't always share a
+    // stem (e.g. "Resume.docx" + "Resume_TwoPage.pdf"), so each keeps its
+    // own name rather than forcing one onto the other.
+    const stem = (f) => safeName(path.basename(f.name || '', path.extname(f.name || '')), fileBase(kind, company, profile));
+    const docxBase = docxFiles.length ? stem(docxFiles[0]) : null;
+    const pdfBase = pdfFiles.length ? stem(pdfFiles[0]) : docxBase;
 
     if (docxFiles.length) {
-      const docxFile = path.join(dir, `${base}.docx`);
+      const docxFile = path.join(dir, `${docxBase}.docx`);
       if (await exists(docxFile)) {
         console.log(`[keep] ${path.basename(docxFile)} is already in ${dir}`);
       } else {
@@ -228,7 +237,7 @@ export async function storeSubmission({ root, company, jobTitle, jobUrl, documen
       stats[`${kind}_docx`] = { ext: 'docx' };
     }
 
-    const pdfFile = path.join(dir, `${base}.pdf`);
+    const pdfFile = path.join(dir, `${pdfBase}.pdf`);
     if (await exists(pdfFile)) {
       written[`${kind}_pdf`] = pdfFile;
       stats[`${kind}_pdf`] = { ext: 'pdf', kept: true };
