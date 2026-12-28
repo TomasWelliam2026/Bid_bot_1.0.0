@@ -3366,6 +3366,37 @@ async function captureChatGptAttachments(tabId) {
         const cards = [...canvasCards, ...bundleCards];
         if (!cards.length) return { files: [] };
 
+        // A file's real bytes, read from the start of the blob, checked
+        // against what its extension says it should be -- confirmed live:
+        // clicking one card's button does not always create exactly one new
+        // Blob and nothing else (ChatGPT's own preview/thumbnail rendering
+        // can create extra ones around the same moment), so "whichever Blob
+        // is newest when this click's wait ends" is not reliably the one
+        // this click actually produced. A record was filed with its
+        // "Paulo.pdf" holding the .docx's own bytes (a ZIP, confirmed by
+        // opening it) this way. Matching the bytes against the extension the
+        // button's own name claims, among every Blob created since this
+        // click started, finds the right one even when more than one landed
+        // in the same window -- and refusing to file one that matches none
+        // of them (rather than guessing the newest) is what stops a wrong
+        // file from ever reaching disk under the wrong name again.
+        const SIGNATURES = {
+          docx: (b) => b[0] === 0x50 && b[1] === 0x4b, // ZIP ("PK..") -- .docx/.xlsx/.zip alike
+          doc: (b) => b[0] === 0xd0 && b[1] === 0xcf, // the legacy OLE2 signature
+          xlsx: (b) => b[0] === 0x50 && b[1] === 0x4b,
+          zip: (b) => b[0] === 0x50 && b[1] === 0x4b,
+          pdf: (b) => b[0] === 0x25 && b[1] === 0x50 && b[2] === 0x44 && b[3] === 0x46, // "%PDF"
+          json: (b) => {
+            const c = String.fromCharCode(b[0]).trim();
+            return c === "{" || c === "[" || b[0] === 0xef; // allowing a UTF-8 BOM
+          }
+        };
+        const extOf = (name) => (/\.([a-z0-9]+)$/i.exec(name || "")?.[1] || "").toLowerCase();
+        const matchesExt = (bytes, ext) => {
+          const check = SIGNATURES[ext];
+          return check ? check(bytes) : true; // an extension with no known signature is taken on trust
+        };
+
         const captured = [];
         const origCreateObjectURL = URL.createObjectURL;
         URL.createObjectURL = function (obj) {
@@ -3380,13 +3411,30 @@ async function captureChatGptAttachments(tabId) {
             button.click();
             const start = Date.now();
             while (captured.length === before && Date.now() - start < 15000) await sleep(100);
-            const entry = captured[captured.length - 1];
-            if (!entry || captured.length === before) continue;
-            const buf = await entry.blob.arrayBuffer();
-            const bytes = new Uint8Array(buf);
+            const freshEntries = captured.slice(before);
+            if (!freshEntries.length) continue;
+
+            const ext = extOf(name);
+            const read = async (entry) => new Uint8Array(await entry.blob.arrayBuffer());
+            let bytes = null;
+            let matched = null;
+            // Newest first -- the right Blob is almost always the last one
+            // created, a stray extra just usually isn't -- but every one
+            // created in this click's own window is checked rather than
+            // assumed, so a same-moment stray never wins just by timing.
+            for (let i = freshEntries.length - 1; i >= 0; i--) {
+              const candidate = await read(freshEntries[i]);
+              if (matchesExt(candidate, ext)) {
+                bytes = candidate;
+                matched = freshEntries[i];
+                break;
+              }
+            }
+            if (!bytes) continue; // nothing captured in this window was actually a `name`-shaped file -- better to skip it than file it under the wrong name
+
             let bin = "";
             for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
-            files.push({ name, mimeType: entry.blob.type || "application/octet-stream", size: entry.blob.size, base64: btoa(bin) });
+            files.push({ name, mimeType: matched.blob.type || "application/octet-stream", size: bytes.length, base64: btoa(bin) });
           }
         } finally {
           URL.createObjectURL = origCreateObjectURL;
