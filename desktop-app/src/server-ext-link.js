@@ -85,8 +85,21 @@ class ServerExtLink extends EventEmitter {
     ).catch(() => null);
     const data = await res?.json().catch(() => null);
     if (!data?.ok) return;
+    // The backend's own buffer (server.js's queueExtBroadcast) is in-memory
+    // and empty again after any backend restart, starting its sequence back
+    // at 1 -- but this app's own `_broadcastSeq` lives through that restart
+    // unchanged. Left alone, every poll after that asks for `since` a
+    // now-stale, too-high number forever: the server always has fewer items
+    // than that, `?since=` filters every one of them out, and this app never
+    // sees another GEN_PROGRESS/MANUAL_RESULT again until it is itself
+    // restarted -- confirmed live, a Manual Generate panel stuck on its last
+    // message forever with the actual run long since finished. A `seq` lower
+    // than what this app already holds only happens when the buffer behind
+    // it is new, so that is the signal to resync to it rather than keep
+    // asking a watermark the new buffer can never reach.
+    if ((data.seq || 0) < this._broadcastSeq) this._broadcastSeq = 0;
     for (const item of data.items || []) this.emit("message", item.payload, {});
-    this._broadcastSeq = data.seq || this._broadcastSeq;
+    this._broadcastSeq = Math.max(this._broadcastSeq, data.seq || 0);
   }
 
   get state() {
