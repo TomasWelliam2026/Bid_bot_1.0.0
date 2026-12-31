@@ -134,6 +134,24 @@ in the menu.
 **Pin on top** keeps the window above other windows; click it to let other
 windows cover it. The window remembers its size and pin.
 
+### What each profile is doing
+
+Every row in Browser Profile (the 🔗 panel) says what its profile is doing:
+three bars for **Read → Write → Save**, the step in words, and how long it has
+been going. The line above the list adds them up — "2 working · 1 needs you ·
+4 idle".
+
+While the panel is open the app asks each extension for its state every few
+seconds, and checks it against the dashboard's records, so a row is never left
+on an old message: a job already filed shows **Saved** and when, and a profile
+not heard from for two minutes says so.
+
+A row turns amber when it needs a look: a step is taking much longer than
+usual, a job failed (with the reason), or a site wants its human check passed.
+**Retry** starts that job over, **Skip** drops it and goes on to the next, and
+**Dismiss** clears a failure. This needs extension 2.1.0 or later in that
+browser profile; an older one shows its progress but has no Retry or Skip.
+
 ### The tray icon
 
 The app starts with no window on screen — only the Bid Bot icon in the

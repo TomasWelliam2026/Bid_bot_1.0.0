@@ -9,6 +9,7 @@
 const { ipcRenderer } = require("electron");
 const fs = require("node:fs");
 const path = require("node:path");
+const { STEPS, describeRun, noteStatus, summarize, elapsed } = require("./run-state");
 
 // The app's logo for the title bar, twice: teal lines for the light theme,
 // and for the dark one the same inverted inside the unicorn's silhouette —
@@ -261,14 +262,30 @@ const BAR_CSS = `
   cursor: pointer;
 }
 #linkPanel .lp-select:disabled { opacity: 0.55; cursor: default; }
-#linkPanel .lp-log {
-  grid-column: 1 / -1;
-  font-family: var(--log-font, monospace);
-  font-size: 10.5px;
-  color: var(--muted, #767685);
-  overflow-wrap: anywhere;
-}
-#linkPanel .lp-log[hidden] { display: none; }
+/* What the profile is doing: Read → Write → Save, a running clock, and —
+   only when it is stuck or failed — Retry and Skip. */
+#linkPanel .lp-summary { margin-bottom: 8px; font-size: 12px; font-weight: 600; color: var(--fg, #1d1d27); }
+#linkPanel .lp-summary:empty { display: none; }
+#linkPanel .lp-run { grid-column: 1 / -1; min-width: 0; font-size: 11.5px; line-height: 1.4; color: var(--muted, #767685); }
+#linkPanel .lp-run[hidden] { display: none; }
+#linkPanel .lp-run-top { display: flex; align-items: center; gap: 8px; }
+#linkPanel .lp-run-label { flex: 1 1 auto; min-width: 0; overflow-wrap: anywhere; }
+#linkPanel .lp-run-time { flex: none; font-variant-numeric: tabular-nums; }
+#linkPanel .lp-run-title { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#linkPanel .lp-run-title:empty { display: none; }
+#linkPanel .lp-steps { flex: none; display: flex; gap: 3px; }
+#linkPanel .lp-steps[hidden] { display: none; }
+#linkPanel .lp-step { width: 16px; height: 4px; border-radius: 2px; background: var(--line, #dcdce6); }
+#linkPanel .lp-step[data-on="done"] { background: var(--ok, #12915f); }
+#linkPanel .lp-step[data-on="now"] { background: var(--accent, #6a5fdb); animation: bb-pulse 1.2s ease-in-out infinite; }
+#linkPanel .lp-run[data-tone="working"] .lp-run-label { color: var(--fg, #1d1d27); }
+#linkPanel .lp-run[data-tone="done"] .lp-run-label { color: var(--ok, #12915f); }
+#linkPanel .lp-run[data-tone="attention"] { padding: 6px 8px; border-radius: 7px; background: var(--warn-soft, #fdf1df); }
+#linkPanel .lp-run[data-tone="attention"] .lp-run-label { color: var(--warn, #a15c07); font-weight: 600; }
+#linkPanel .lp-run[data-tone="attention"] .lp-step[data-on="now"] { background: var(--warn, #a15c07); animation: none; }
+#linkPanel .lp-run-actions { display: flex; gap: 6px; margin-top: 5px; }
+#linkPanel .lp-run-actions[hidden] { display: none; }
+@media (prefers-reduced-motion: reduce) { #linkPanel .lp-step { animation: none !important; } }
 /* Shown in linkPanel while it is still loading (fillLinkPanel's own awaits —
    Octo's profiles, the running browsers, the bid profiles) — the panel is
    otherwise simply blank for that stretch, which reads as broken rather
@@ -1589,15 +1606,133 @@ function buildBar() {
       renderLinkRows(bidProfiles);
     });
 
-    const log = document.createElement("div");
-    log.className = "lp-log";
-    const logText = status?.error || profileLogs.get(item.key) || "";
-    log.textContent = logText;
-    log.hidden = !logText;
-
-    row.append(name, select, selectBtn, log);
+    row.append(name, select, selectBtn, runView(item));
     return row;
   }
+
+  // The part of a row that says what its profile is doing. Built once with the
+  // row and then only ever updated in place (drawRuns): these change every
+  // second, and rebuilding the row for it would close a bid profile menu the
+  // user has open and drop a choice not saved yet.
+  const runViews = new Map(); // item.key -> { item, el, parts }
+
+  function runView(item) {
+    const el = document.createElement("div");
+    el.className = "lp-run";
+    el.hidden = true;
+    const part = (tag, className) => {
+      const node = document.createElement(tag);
+      node.className = className;
+      return node;
+    };
+    const top = part("div", "lp-run-top");
+    const steps = part("span", "lp-steps");
+    steps.setAttribute("role", "img");
+    const bars = STEPS.map(() => part("span", "lp-step"));
+    steps.append(...bars);
+    const label = part("span", "lp-run-label");
+    const time = part("span", "lp-run-time");
+    top.append(steps, label, time);
+    const title = part("div", "lp-run-title");
+    const actions = part("div", "lp-run-actions");
+    actions.hidden = true;
+    const buttons = {};
+    for (const [action, text] of [["retry", "Retry"], ["skip", "Skip"]]) {
+      const b = part("button", "lp-select");
+      b.type = "button";
+      b.textContent = text;
+      b.addEventListener("click", () => runAction(item.key, action));
+      buttons[action] = b;
+    }
+    actions.append(buttons.retry, buttons.skip);
+    el.append(top, title, actions);
+    runViews.set(item.key, { item, el, steps, bars, label, time, title, actions, buttons, view: null });
+    drawRun(runViews.get(item.key), Date.now());
+    return el;
+  }
+
+  function viewOf(item, now) {
+    const status = profileStatuses.get(item.key);
+    const note = runNotes.get(item.key);
+    if (note && now - note.at < 8000) return { tone: "attention", label: note.text, title: "", actions: [] };
+    if (status?.error) return { tone: "attention", label: status.error, title: "", actions: [] };
+    return describeRun({
+      run: runs.get(item.key),
+      line: profileLogs.get(item.key),
+      online: status ? status.state !== "disconnected" : item.c.online,
+      records: runRecords,
+      bidProfileId: links[item.key] == null ? null : Number(links[item.key]),
+      now
+    });
+  }
+
+  const setText = (node, text) => {
+    if (node.textContent !== text) node.textContent = text;
+  };
+
+  function drawRun(v, now) {
+    const view = viewOf(v.item, now);
+    v.view = view;
+    v.el.hidden = !view.label;
+    v.el.dataset.tone = view.tone;
+    setText(v.label, view.label);
+    setText(v.title, view.title || "");
+    v.title.title = view.title || "";
+    setText(v.time, view.since ? elapsed(now - view.since) : "");
+    v.steps.hidden = view.step == null;
+    if (view.step != null) {
+      v.steps.setAttribute("aria-label", `Step ${view.step + 1} of ${STEPS.length}: ${STEPS[view.step]}`);
+      v.steps.title = STEPS.join(" → ");
+      v.bars.forEach((bar, i) => (bar.dataset.on = i < view.step ? "done" : i === view.step ? "now" : ""));
+    }
+    v.actions.hidden = !view.actions.length;
+    const failed = view.step == null;
+    setText(v.buttons.skip, failed ? "Dismiss" : "Skip");
+    for (const [action, b] of Object.entries(v.buttons)) {
+      b.hidden = !view.actions.includes(action);
+      b.disabled = actingOn.has(v.item.key);
+    }
+  }
+
+  function drawRuns() {
+    if (linkPanel.hidden) return;
+    const now = Date.now();
+    for (const v of runViews.values()) drawRun(v, now);
+    const summary = linkPanel.querySelector(".lp-summary");
+    if (summary) setText(summary, summarize([...runViews.values()].map((v) => v.view)));
+  }
+
+  async function runAction(key, action) {
+    const id = runViews.get(key)?.view?.id;
+    if (!id || actingOn.has(key)) return;
+    actingOn.add(key);
+    drawRuns();
+    const reply = await ipcRenderer.invoke("app:runAction", key, action, id).catch((err) => ({ ok: false, error: err.message }));
+    actingOn.delete(key);
+    if (!reply?.ok) runNotes.set(key, { text: `Could not ${action}: ${reply?.error || "no answer"}`, at: Date.now() });
+    await checkRuns();
+  }
+
+  // Asks every profile what it is doing. Only while the panel is open: the
+  // rows are the only thing that reads it.
+  let checkingRuns = false;
+  async function checkRuns() {
+    if (checkingRuns || linkPanel.hidden) return;
+    checkingRuns = true;
+    try {
+      const { states, records } = await ipcRenderer.invoke("app:runStates");
+      const now = Date.now();
+      for (const [key, status] of Object.entries(states)) runs.set(key, noteStatus(runs.get(key), status, now, true));
+      runRecords = records;
+    } catch {
+      /* the rows go by what they last heard, and say so once that is old */
+    } finally {
+      checkingRuns = false;
+      drawRuns();
+    }
+  }
+  setInterval(checkRuns, 8000);
+  setInterval(drawRuns, 1000);
 
   // Picking a row (Select) works exactly like clicking its circle in the
   // bar above (app:chooseProfile) — there is no connect-profile/
@@ -1607,7 +1742,7 @@ function buildBar() {
   async function selectExtProfile(item) {
     const reply = await ipcRenderer.invoke("app:chooseProfile", item.c.id, item.c.profile?.dir);
     if (!reply.ok) {
-      profileLogs.set(item.key, reply.error || "could not select");
+      runNotes.set(item.key, { text: reply.error || "could not select", at: Date.now() });
       return;
     }
     fillChoices(reply.choices, reply.choice);
@@ -1620,13 +1755,26 @@ function buildBar() {
   // what is already loaded, without re-fetching the bid profile list —
   // cheap enough to call on every status push.
   let lastBidProfiles = [];
+  let drawnRows = "";
   function renderLinkRows(bidProfiles = lastBidProfiles) {
     lastBidProfiles = bidProfiles;
     const rows = profileItems(choices);
     const head = linkPanel.querySelector(".lp-head");
+    // Called on every status push and list refresh, most of which change
+    // nothing here: rebuilding anyway closed an open bid profile menu.
+    const drawn = JSON.stringify([
+      rows.map((item) => [item.key, item.name, profileStatuses.get(item.key)?.state ?? item.c.online, pendingProfiles.has(item.key), links[item.key] ?? null]),
+      pickedKey(),
+      bidProfiles.map((p) => [p.id, p.name, p.sheet?.country, p.sheet?.role])
+    ]);
+    if (rows.length && drawn === drawnRows && linkPanel.querySelector(".lp-row")) return drawRuns();
+    drawnRows = drawn;
+    // A bid profile picked but not saved yet stays picked.
+    const unsaved = new Map([...linkSelects].filter(([key, select]) => select.value !== String(links[key] ?? "")).map(([key, select]) => [key, select.value]));
     linkPanel.querySelectorAll(".lp-row").forEach((el) => el.remove());
     linkPanel.querySelectorAll(".hint:not(.lp-token-hint)").forEach((el) => el.remove());
     linkSelects.clear();
+    runViews.clear();
     if (!rows.length) {
       const msg = linkMessage("No browser profile has the connector extension paired yet — pair one from the connector-key button.");
       if (head) head.after(msg);
@@ -1636,10 +1784,12 @@ function buildBar() {
     let after = head;
     for (const item of rows) {
       const row = linkRow(item, bidProfiles);
+      if (unsaved.has(item.key)) linkSelects.get(item.key).value = unsaved.get(item.key);
       if (after) after.after(row);
       else linkPanel.prepend(row);
       after = row;
     }
+    drawRuns();
   }
 
   // Everything here is fetched before the panel's own DOM is touched: opening
@@ -1732,9 +1882,13 @@ function buildBar() {
     });
     actions.append(save);
 
-    linkPanel.replaceChildren(tokenRow, head);
+    const summary = document.createElement("div");
+    summary.className = "lp-summary";
+    summary.setAttribute("role", "status");
+    linkPanel.replaceChildren(tokenRow, summary, head);
     renderLinkRows(reply.profiles);
     linkPanel.append(actions);
+    checkRuns();
   }
 
   // Same slide as the extension's own settings panels (sidepanel.js's
@@ -1790,6 +1944,7 @@ function buildBar() {
     showOctoPanel(false);
     showServerPanel(false);
     showAiPanel(false);
+    linkSelects.clear(); // opened afresh: from what is saved
     fillLinkPanel();
     setPanelVisible(linkPanel, open);
   }
@@ -1849,7 +2004,11 @@ function buildBar() {
   // -------------------------------------------------------------------------
 
   const profileStatuses = new Map(); // profile id -> last app:profileStatus
-  const profileLogs = new Map(); // profile id -> last rt:profileMessage text
+  const profileLogs = new Map(); // profile id -> { text, at }: its last line about the feed
+  const runs = new Map(); // profile id -> its job in hand (see run-state.js)
+  const runNotes = new Map(); // profile id -> { text, at }: why a click on its row did nothing
+  const actingOn = new Set(); // ids with a Retry/Skip in flight
+  let runRecords = []; // the dashboard's newest records
   const pendingProfiles = new Set(); // ids with a connect/disconnect in flight
 
   // A one-line gloss of a background.js status message — not a copy of the
@@ -1866,19 +2025,6 @@ function buildBar() {
         return `batch ${message.batch} done (${message.done}/${message.size})`;
       case "FEED_DONE":
         return `feed done — ${message.reason || ""}`.trim();
-      case "DETAIL_STATUS":
-        // "" (not null) once the job clears — null here would leave a Stop/Force
-        // Stop's last "waiting: …" line stuck forever, since the listener below
-        // only overwrites profileLogs when logLineFor returns non-null.
-        return message.status?.active ? `${message.status.active.stage}: ${message.status.active.title}` : "";
-      case "MANUAL_STATUS":
-        return `${message.stage}${message.profile ? ` (${message.profile})` : ""}`;
-      // Sent once a Manual Generate run settles (success or failure), so its
-      // last stage ("saving (...)") does not sit here forever — a Manual run
-      // only ever reports stages up to its last one, with nothing after to
-      // overwrite this with once it is actually done.
-      case "MANUAL_IDLE":
-        return "";
       case "TERM_STARTED":
         return `searching “${message.term}” (${message.index + 1}/${message.total})`;
       case "RECRUITER_SEND_STATUS":
@@ -1889,9 +2035,14 @@ function buildBar() {
   }
 
   ipcRenderer.on("rt:profileMessage", (_e, { profileId, message }) => {
-    const line = logLineFor(message);
-    if (line !== null) profileLogs.set(profileId, line);
-    if (!linkPanel.hidden) renderLinkRows();
+    const now = Date.now();
+    if (message?.type === "DETAIL_STATUS") runs.set(profileId, noteStatus(runs.get(profileId), message.status, now, false));
+    const text = logLineFor(message);
+    if (text !== null) {
+      const over = message.type === "BATCH_CLEARED" || message.type === "FEED_DONE" || message.status?.streaming === false;
+      profileLogs.set(profileId, { text, at: now, tone: message.status?.error ? "attention" : over ? "idle" : "working" });
+    }
+    drawRuns();
   });
   ipcRenderer.on("app:profileStatus", (_e, status) => {
     profileStatuses.set(status.profileId, status);

@@ -1300,6 +1300,53 @@ app.whenReady().then(async () => {
     return { choices: browserChoices(), choice: currentChoice()?.id ?? null };
   });
 
+  // What every paired profile is doing right now, for the Browser Profile
+  // rows — asked of each extension, with the newest records beside it so a
+  // job that is already filed is never shown as still going (run-state.js).
+  // A profile that does not answer is left out: its row goes by what it last
+  // heard, and says so once that is old.
+  let recentRecords = { at: 0, records: [] };
+  async function loadRecentRecords() {
+    const url = String(settings.serverUrl || "").trim().replace(/\/+$/, "");
+    if (!url || Date.now() - recentRecords.at < 30000) return recentRecords.records;
+    try {
+      const res = await fetch(`${url}/api/records?limit=300`, { headers: serverHeaders(), signal: AbortSignal.timeout(8000) });
+      const data = await res.json();
+      if (res.ok && Array.isArray(data?.records)) {
+        const records = data.records.map(({ id, user_id, company, job_title, status, created_at }) => ({ id, user_id, company, job_title, status, created_at }));
+        recentRecords = { at: Date.now(), records };
+      }
+    } catch {
+      /* the last list stands until the server answers again */
+    }
+    return recentRecords.records;
+  }
+  const extEngineOf = (installId) => ensureEngine(`extsrv:${installId}${PROFILE_SEP}${installId}`);
+  ipcMain.handle("app:runStates", async () => {
+    const states = {};
+    const [records] = await Promise.all([
+      loadRecentRecords(),
+      ...[...serverRosterLive.keys()].map(async (installId) => {
+        const eng = extEngineOf(installId);
+        const reply = await eng.api
+          .fromPanel({ type: "GET_RUN_STATE" }, { timeoutMs: 5000, signal: AbortSignal.timeout(7000) })
+          .catch(() => null);
+        if (reply?.ok && reply.status) states[eng.id] = reply.status;
+      })
+    ]);
+    return { states, records };
+  });
+  ipcMain.handle("app:runAction", async (_e, key, action, id) => {
+    const type = { skip: "SKIP_JOB", retry: "RETRY_JOB" }[action];
+    const eng = engines.get(key);
+    if (!type || !eng) return { ok: false, error: "that profile is not connected" };
+    try {
+      return (await eng.api.fromPanel({ type, id }, { timeoutMs: 10000 })) || { ok: false, error: "no answer" };
+    } catch (err) {
+      return { ok: false, error: err?.message || String(err) };
+    }
+  });
+
   ipcMain.handle("app:links", () => settings.profileLinks || {});
   ipcMain.handle("app:octoRefresh", () => refreshOctoFoldersAndPush());
   // Saved only: Load profiles reads the list with what is saved. A blank

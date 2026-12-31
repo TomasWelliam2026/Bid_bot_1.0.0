@@ -1728,29 +1728,113 @@ function broadcast(message) {
 // the panel can count the seconds a slow answer has been taking, and `profile`
 // is whose resume the step is for, once there is one.
 //   opening → reading → (per profile) waiting (for ChatGPT) → building → saving
+//
+// The feed's queue and a manual Generate can overlap, so each job holds its
+// own entry: whichever moved last is the one shown, and finishing one never
+// wipes (or leaves behind) the other's.
 let active = null;
+const stages = new Map(); // job -> its `active`
+const jobRuns = new Map(); // job -> { id, controller, wish } for Skip/Retry
+let jobRunCounter = 0;
+
+// How the last finished job came out, and what it would take to run it again.
+let lastOutcome = null; // { id, title, company, profile, ok, error, at, canRetry }
+let retryLast = null; // () => reply
 
 function setStage(job, stage, profile = null) {
-  active = job && stage ? { key: job.key, title: job.title, stage, profile, at: Date.now() } : null;
+  stages.delete(job);
+  stages.set(job, { id: jobRuns.get(job)?.id, key: job.key, title: job.title, company: job.company, stage, profile, at: Date.now() });
+  active = stages.get(job);
   queueStatus();
 }
 
+// Says nothing itself: the caller has an outcome to report with it.
+function clearStage(job) {
+  stages.delete(job);
+  active = [...stages.values()].at(-1) || null;
+}
+
+// One job's own way of being cut short, alongside the run's Stop. `wish` is
+// "skip" or "retry" once the user has asked for one.
+function beginJob(job, signal) {
+  const controller = new AbortController();
+  const run = { id: `j${Date.now().toString(36)}${++jobRunCounter}`, controller, wish: null };
+  jobRuns.set(job, run);
+  run.signal = signal ? AbortSignal.any([signal, controller.signal]) : controller.signal;
+  return run;
+}
+
+// The one thing worth saying about a job once it is over.
+function noteOutcome(job, run, { results = [], error = null, duplicate = false }, retry) {
+  const failed = results.find((r) => !r.save?.ok);
+  const why = error || (failed && (failed.resume?.error || failed.save?.error || "it was not saved"));
+  if (!why && !results.length && !duplicate) return; // read only, or a LinkedIn job: nothing to tell
+  lastOutcome = {
+    id: run.id,
+    title: job.title,
+    company: job.company,
+    profile: (failed || results.at(-1))?.profileName || null,
+    ok: !why,
+    duplicate,
+    error: why || null,
+    at: Date.now(),
+    canRetry: !!why
+  };
+  retryLast = why ? retry : null;
+}
+
+function runStatus(extra = {}) {
+  return {
+    draining,
+    pending: queue.length,
+    visited: visitedCount,
+    saved: savedCount,
+    skipped: skippedCount,
+    accepted: acceptedCount,
+    checking: checkQueue.length,
+    generated: generatedCount,
+    active,
+    last: lastOutcome,
+    now: Date.now(), // `at` is this machine's clock, which may not be the reader's
+    ...extra
+  };
+}
+
 function queueStatus(extra = {}) {
-  broadcast({
-    type: "DETAIL_STATUS",
-    status: {
-      draining,
-      pending: queue.length,
-      visited: visitedCount,
-      saved: savedCount,
-      skipped: skippedCount,
-      accepted: acceptedCount,
-      checking: checkQueue.length,
-      generated: generatedCount,
-      active,
-      ...extra
-    }
-  });
+  broadcast({ type: "DETAIL_STATUS", status: runStatus(extra) });
+}
+
+// Skip / Retry on a profile's row in the app. `id` is the job the row was
+// showing, so a click that lands late never hits the job after it.
+function actOnJob(id, wish) {
+  for (const run of jobRuns.values()) {
+    if (run.id !== id) continue;
+    run.wish = wish;
+    lastOutcome = null; // an older job's: not what this click leaves behind
+    retryLast = null;
+    run.controller.abort();
+    return { ok: true };
+  }
+  if (!lastOutcome || lastOutcome.id !== id) return { ok: false, error: "that job is already over" };
+  if (wish === "retry") {
+    const reply = retryLast ? retryLast() : { ok: false, error: "that job cannot be tried again" };
+    if (!reply.ok) return reply;
+  }
+  lastOutcome = null;
+  retryLast = null;
+  queueStatus();
+  return { ok: true };
+}
+
+// A failed feed job, put back at the front. The profiles it was saved for
+// already are kept, so only the ones that failed are written again.
+function requeueJob(job) {
+  if (!visitEnabled) return { ok: false, error: "the run is stopped — press Start, then try again" };
+  job.partialResults = (job.partialResults || []).filter((r) => r.save?.ok);
+  queue.unshift(job);
+  building = true;
+  drain();
+  return { ok: true };
 }
 
 async function drain() {
@@ -1761,10 +1845,12 @@ async function drain() {
 
   try {
     while (queue.length && visitEnabled) {
-      const signal = runSignal();
-      if (signal?.aborted) break;
+      const stopSignal = runSignal();
+      if (stopSignal?.aborted) break;
 
       const job = queue.shift();
+      const run = beginJob(job, stopSignal);
+      const signal = run.signal; // Stop, or this job's own Skip/Retry
       setStage(job, "opening");
 
       // Everything here has already cleared the duplicate filter, so this
@@ -1817,8 +1903,13 @@ async function drain() {
       // Leave the record clean and put it back at the front so a later Start
       // picks it up where it left off, rather than storing half of one.
       // It stays in `queued` — it is still spoken for, just back at the front.
-      if (detail.stopped) {
+      jobRuns.delete(job);
+      if (detail.stopped && run.wish === "skip" && !stopSignal?.aborted) {
+        detail = { ...detail, stopped: false, ok: false, error: "skipped" };
+      } else if (detail.stopped) {
+        clearStage(job);
         queue.unshift(job);
+        if (run.wish === "retry" && !stopSignal?.aborted) continue;
         break;
       }
 
@@ -1828,17 +1919,23 @@ async function drain() {
       }
 
       visitedCount++;
-      active = null; // its row now shows the outcome instead
+      clearStage(job); // its row now shows the outcome instead
+      if (run.wish !== "skip") {
+        noteOutcome(job, run, { results: detail.results, error: detail.profilesError || (detail.ok ? null : detail.error) }, () => requeueJob(job));
+      }
+      queueStatus();
       await updateJob(job.key, { detail });
       broadcast({ type: "JOB_DETAIL", key: job.key, detail });
 
       // Politeness toward jobright.ai for having opened a page. Duplicates
       // never reach this queue, so every job here did open one.
-      if (queue.length && !signal?.aborted && !sourceOf(job).api) await sleep(DETAIL_GAP_MS);
+      if (queue.length && !stopSignal?.aborted && !sourceOf(job).api) await sleep(DETAIL_GAP_MS);
     }
   } finally {
     draining = false;
-    active = null;
+    // Only the queue's own: a manual Generate may still be going.
+    for (const job of [...stages.keys()]) if (!job.manual) clearStage(job);
+    for (const job of [...jobRuns.keys()]) if (!job.manual) jobRuns.delete(job);
     if (!queue.length) building = false; // built: the next search can begin
     releaseAwake();
     queueStatus({ drained: true });
@@ -4317,7 +4414,14 @@ async function generateManual(input, requestId) {
   const selection = await selectedProfiles();
   if (!selection.ok) return { ok: false, error: selection.error };
 
-  const { signal, done } = trackedSignal();
+  const { signal: stopSignal, done } = trackedSignal();
+  const job = { href: url, company, title, manual: true };
+  const run = beginJob(job, stopSignal);
+  const signal = run.signal; // Force Stop, or this job's own Skip/Retry
+  const again = () => {
+    generateManual(input, `retry-${run.id}`).catch((err) => console.error("[manual retry]", err));
+    return { ok: true };
+  };
   // drain() (the feed pipeline) holds the service worker awake for its whole
   // run so a long ChatGPT wait never gets the worker killed mid-answer --
   // Manual's own Generate goes through the same long askChatGptTab wait (via
@@ -4329,10 +4433,10 @@ async function generateManual(input, requestId) {
   holdAwake();
   try {
     announceManualProgress(requestId, "Checking whether the collector already has this job…");
-    const job = { href: url, company, title };
     const check = await checkExisting(job, signal, selection.profiles);
     if (check.stopped) return { ok: false, stopped: true };
     if (!check.pending.length) {
+      noteOutcome(job, run, { duplicate: true });
       return announceManualResult(requestId, { ok: true, duplicate: true, existingOn: check.existing, results: [] });
     }
 
@@ -4346,6 +4450,7 @@ async function generateManual(input, requestId) {
       results.push(result);
     }
 
+    noteOutcome(job, run, { results }, again);
     return announceManualResult(requestId, {
       ok: true,
       duplicate: false,
@@ -4354,8 +4459,15 @@ async function generateManual(input, requestId) {
       checkError: check.error
     });
   } finally {
+    // buildFor set this job's stage as it went; nothing else takes it down, so
+    // without this the last one ("saving", or "waiting" after a failure) was
+    // reported as going on until the worker restarted.
+    clearStage(job);
+    jobRuns.delete(job);
+    queueStatus();
     releaseAwake();
     done();
+    if (run.wish === "retry" && !stopSignal.aborted) again();
   }
 }
 
@@ -5416,6 +5528,18 @@ export async function handle(msg) {
     // Manual mode's Generate. Forwards to the app (see generateManual above)
     // and answers with both outcomes; it never throws, so the panel always has
     // something to report against the job.
+    // What this profile is doing right now, asked rather than overheard: the
+    // app's rows check it every few seconds, so a status that never arrived
+    // (or a worker that restarted mid-job) cannot leave a row wrong.
+    case "GET_RUN_STATE":
+      return { ok: true, status: runStatus() };
+
+    case "SKIP_JOB":
+      return actOnJob(msg.id, "skip");
+
+    case "RETRY_JOB":
+      return actOnJob(msg.id, "retry");
+
     case "GENERATE_MANUAL":
       return generateManual(msg.job, msg.requestId);
 
